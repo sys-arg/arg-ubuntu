@@ -2,6 +2,7 @@
 #define ARG_TUI_H
 
 #include "arg_types.h"
+#include "logger.h"
 
 /* A/B/C review draft. Commands are emitted from the UI on the main thread. */
 typedef enum {
@@ -25,5 +26,13 @@ typedef struct {
  * operations return ARG_UNSUPPORTED. Only the backend can mutate its state.
  */
 typedef ArgResult (*ArgCommandHandler)(void *context, const ArgCommand *command);
+
+/* Runs synchronously on the main thread. The caller owns log and context.
+ * on_idle, when provided, drains backend events into the log on that thread.
+ * The optional handler receives Exit. ARG_OK permits the UI to close.
+ * Both callbacks are borrowed for the duration of this call.
+ */
+ArgResult arg_tui_run(ArgActivityLog *log, ArgCommandHandler handler,
+                      void (*on_idle)(void *context), void *context);
 
 #endif
