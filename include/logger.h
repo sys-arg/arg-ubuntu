@@ -21,6 +21,14 @@ typedef struct {
     const char *message;
 } ArgLogEntry;
 
+/* Main-thread lifecycle. A successful append advances the sequence by one.
+ * The retained entries occupy [sequence - count, sequence).
+ */
+ArgActivityLog *arg_log_create(void);
+void arg_log_destroy(ArgActivityLog *log);
+size_t arg_log_count(const ArgActivityLog *log);
+uint64_t arg_log_sequence(const ArgActivityLog *log);
+
 /* Copies entry and message into the bounded log on success. */
 ArgResult arg_log_append(ArgActivityLog *log, const ArgLogEntry *entry);
 
