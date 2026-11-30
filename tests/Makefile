@@ -11,6 +11,10 @@ PTY_TESTS := $(sort $(wildcard tests/test_pty_*.py))
 .PHONY: test test-c test-pty product clean
 test: test-c test-pty
 
+# This standalone fixture test compiles the module in its test translation unit.
+tests/.build/test_cgroup_manager: CPPFLAGS += $(shell pkg-config --cflags libsystemd)
+tests/.build/test_cgroup_manager: LDLIBS += $(shell pkg-config --libs libsystemd)
+
 test-c: $(C_TESTS)
 	@set -e; for test in $(C_TESTS); do echo "$$test"; "$$test"; done
 
