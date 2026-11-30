@@ -39,23 +39,24 @@
 
 ## 검증 결과
 
-- 환경 — WSL2 Ubuntu 24.04.4 LTS 일반 사용자, Linux 6.18.58.1, cgroup v2. 저장소 루트의 `feature/16-group-monitor`에서 실행했다. 작업 시작 시 브랜치는 로컬 `dev`의 `eb0e3a9`와 일치했다.
-- 아래 명령은 모두 종료 코드 0을 반환했다. 제품 빌드와 테스트 빌드는 경고 없이 완료됐다. C 테스트 실행 파일 3개와 PTY 테스트 4개가 통과했다. 도움말은 `Usage: arg [--help]`를 출력했다.
+- 환경 — WSL2 Ubuntu 24.04.4 LTS 일반 사용자, Linux 6.18.58.1, cgroup v2. 저장소 루트의 `feature/16-group-monitor`에서 실행했다.
+- GitHub의 `dev`와 로컬 `origin/dev`가 `0ab15f62203a11844a996b6c3fa7e9af6e24633f`로 일치했다. 작업 트리가 깨끗하고 원격에 작업 브랜치가 없음을 확인한 뒤 `git rebase origin/dev`를 실행했다. 충돌 없이 기능 커밋이 `8296f87932604b7ecc55211d6f0a5768cf1b68b4`로 다시 적용됐다.
+- Rebase 직후 아래 명령은 모두 종료 코드 0을 반환했다. 제품 빌드와 테스트 빌드는 경고 없이 완료됐다. C 테스트 실행 파일 6개와 PTY 테스트 6개가 통과했다. 도움말은 `Usage: arg [--help]`를 출력했다.
 
 ```sh
 pkg-config --exists libsystemd ncursesw libarchive libcurl openssl json-c
+make -f tests/Makefile clean
 make clean
 make
-make -f tests/Makefile clean
 make -f tests/Makefile test
 ./arg --help
 git diff --check
+git diff --check origin/dev
 ```
 
 - fixture에서 1.5초 구간의 CPU 200%, Share 75%와 25%, 0 분모의 Idle, 메모리 합산 2 MiB, 동일 scope·하위 그룹 중복 제거를 확인했다.
 - PID가 Unknown인 사례에서 `0 running / 2 monitored`와 유효한 CPU·메모리 수치가 함께 유지됨을 확인했다. 새 scope, 종료·Stopping scope, scope 세대 및 ID·경로 변경, 카운터 감소, 동일·역행 시각, 읽기 실패와 복구, 빈 그룹·Sampling·Unavailable 구분을 확인했다.
 - 교차 그룹 동일 경로와 부모·자식 경로 각각에서 입력 순서를 뒤집어 양쪽 그룹의 CPU·메모리·Share가 모두 Unavailable임을 확인했다. 해소 직후 메모리 1.5 MiB·2 MiB와 CPU·Share Sampling, 다음 샘플에서 CPU 150%·50%와 Share 75%·25%를 확인했다.
 - 동일 경로의 세대 변경 직후 Sampling과 다음 CPU 50%, PID 확인이 일시적으로 실패한 샘플에서 CPU 100%와 `0 running / 1 monitored`를 확인했다. CPU 또는 메모리만 읽기 실패한 경우 다른 측정값을 유지했고, `ARG_BUSY` 재호출이 결과와 다음 샘플의 baseline·경과 시간에 영향을 주지 않음을 확인했다.
-- 1차 테스트 후 #16 본문과 합의 댓글을 다시 조회했다. GitHub의 `dev`가 로컬 `origin/dev`의 `0ab15f6`와 일치함을 확인하고 전체 변경 파일을 대조했다. 해당 커밋은 현재 작업 브랜치보다 두 커밋 앞서며, 공통 변경 경로인 `tests/Makefile`의 변경 구간은 겹치지 않았다.
-- `git archive`로 최신 `origin/dev`의 임시 검증 디렉터리를 만들고 `git apply --check`로 추적 파일의 패치 적용 가능 여부를 검사했다. 미추적 파일의 경로 충돌도 확인했다. 그 사본에 #16 변경을 적용해 `make clean`, `make`, `make -f tests/Makefile test`, `./arg --help`를 실행했다. C 테스트 실행 파일 6개와 PTY 테스트 6개가 통과했다.
+- 통합 후 #16 본문과 합의 댓글을 다시 조회하고 `origin/dev` 기준 최종 변경 범위를 대조했다. `git range-diff`에서 기능 패치가 동일함을 확인했다. 공용 테스트 자동 등록을 유지하며 Monitor 테스트 의존성만 추가했고, 루트 `Makefile`과 공용 타입의 diff는 비어 있었다.
 - 미검증 — 실제 systemd scope 라이프사이클과 Monitor의 연결, 실측 카운터의 종단 간 확인, All Groups 렌더링은 후속 범위다. 현재 세션의 `systemctl --user is-system-running`은 `Failed to connect to bus: Operation not permitted`를 반환했다.
