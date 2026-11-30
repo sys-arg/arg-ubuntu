@@ -34,3 +34,11 @@ tests/.build:
 
 clean:
 	$(RM) -r tests/.build
+
+tests/.build/test_arg_metrics: tests/.build/metrics.o
+tests/.build/test_monitor: tests/.build/monitor.o tests/.build/metrics.o
+
+tests/.build/metrics.o tests/.build/monitor.o: tests/.build/%.o: src/%.c tests/Makefile | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include tests/.build/metrics.d tests/.build/monitor.d
