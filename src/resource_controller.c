@@ -17,6 +17,11 @@ struct ArgResourceController {
     const ArgStateIo *state;
     int root;
     bool pending_update;
+    struct {
+        bool active;
+        ArgCgroupUnit unit;
+        uint64_t target;
+    } unsettled[2];
     ArgPolicyResult result;
 };
 
@@ -126,6 +131,18 @@ static void diagnose_cpu(ArgResourceController *controller)
     fclose(file);
 }
 
+static void request_weight(ArgResourceController *controller, size_t index,
+                            const ArgCgroupUnit *unit, uint64_t target,
+                            ArgCgroupError *error)
+{
+    arg_cgroup_set_weight(controller->manager, unit, target, error);
+    if (error->result == ARG_CGROUP_RETRY) {
+        controller->unsettled[index].active = true;
+        controller->unsettled[index].unit = *unit;
+        controller->unsettled[index].target = target;
+    }
+}
+
 /* ensure_slices may stop at the first absent CPU interface. Repair only the
  * same, observed-owned Unit's missing weight, then continue partial creation.
  */
@@ -154,11 +171,16 @@ static bool prepare_slices(ArgResourceController *controller)
                 value.read_error.system_errno == ENOENT) {
                 ArgCgroupError error;
                 controller->pending_update = true;
-                arg_cgroup_set_weight(controller->manager, &unit, weights[i], &error);
+                if (i > 0) {
+                    request_weight(controller, i - 1, &unit, weights[i], &error);
+                } else {
+                    arg_cgroup_set_weight(controller->manager, &unit, weights[i], &error);
+                }
                 if (i > 0) {
                     ArgPolicySliceResult *slice = i == 1 ? &controller->result.agent :
                                                          &controller->result.app;
                     slice->update_requested = true;
+                    slice->rollback_unavailable = true;
                     slice->update_error = error;
                 } else if (error.result != ARG_CGROUP_OK) {
                     controller->result.preparation_error = error;
@@ -264,6 +286,11 @@ ArgResult arg_resource_log_result(const ArgPolicyResult *result, ArgActivityLog 
             value->rollback_error.result, value->rollback_error.system_errno,
             value->rollback_error.message);
         status = arg_log_append(log, &entry);
+        if (status == ARG_OK && value->rollback_unavailable) {
+            snprintf(message, sizeof message, "%s rollback unavailable: previous cpu.weight unknown",
+                     slices[i]);
+            status = arg_log_append(log, &entry);
+        }
     }
     return status;
 }
@@ -279,6 +306,32 @@ ArgResult arg_resource_prepare(ArgResourceController *controller)
     result->cpu_available_known = false;
     result->cpu_available = false;
     result->verification = ARG_POLICY_PENDING;
+    /* Never race a timed-out update/rollback with a different target. Keep the
+     * original identity across calls, even if a same-name Unit is recreated.
+     */
+    bool waiting = false;
+    ArgPolicySliceResult *pending_values[] = { &result->agent, &result->app };
+    for (size_t i = 0; i < 2; ++i) {
+        if (!controller->unsettled[i].active) continue;
+        ArgCgroupUnit current;
+        if (read_weight(controller, slices[i], &controller->unsettled[i].unit,
+                        &current, pending_values[i]) &&
+            pending_values[i]->applied == controller->unsettled[i].target) {
+            controller->unsettled[i].active = false;
+        } else {
+            waiting = true;
+        }
+    }
+    if (waiting) {
+        for (size_t i = 0; i < 2; ++i) {
+            if (controller->unsettled[i].active) continue;
+            ArgCgroupUnit current;
+            read_weight(controller, slices[i], NULL, &current, pending_values[i]);
+        }
+        failure(&result->preparation_error, ARG_CGROUP_RETRY, EINPROGRESS,
+                "Awaiting timed-out weight target; no further writes");
+        return ARG_BUSY;
+    }
     bool prepared = prepare_slices(controller);
     ArgPolicySliceResult *values[] = { &result->agent, &result->app };
     ArgCgroupUnit units[2];
@@ -294,16 +347,20 @@ ArgResult arg_resource_prepare(ArgResourceController *controller)
         return ARG_BUSY;
     }
     uint64_t previous[] = { values[0]->applied, values[1]->applied };
-    bool uncertain[2] = {false, false};
+    for (size_t i = 0; i < 2; ++i) {
+        if (!values[i]->update_requested) {
+            values[i]->previous_known = true;
+            values[i]->previous = previous[i];
+        }
+    }
     for (size_t i = 0; i < 2; ++i) {
         if (previous[i] == desired[i]) {
             continue;
         }
         values[i]->update_requested = true;
         controller->pending_update = true;
-        ArgCgroupResult request = arg_cgroup_set_weight(controller->manager, &units[i],
-                                     desired[i], &values[i]->update_error);
-        uncertain[i] = request == ARG_CGROUP_RETRY;
+        request_weight(controller, i, &units[i], desired[i], &values[i]->update_error);
+        ArgCgroupResult request = values[i]->update_error.result;
         if (request != ARG_CGROUP_OK && request != ARG_CGROUP_RETRY) {
             break;
         }
@@ -311,6 +368,8 @@ ArgResult arg_resource_prepare(ArgResourceController *controller)
     for (size_t i = 0; i < 2; ++i) {
         ArgCgroupUnit current;
         read_weight(controller, slices[i], &units[i], &current, values[i]);
+        if (values[i]->known && values[i]->applied == desired[i])
+            controller->unsettled[i].active = false;
     }
     if (values[0]->known && values[1]->known &&
         values[0]->applied == desired[0] && values[1]->applied == desired[1]) {
@@ -321,27 +380,31 @@ ArgResult arg_resource_prepare(ArgResourceController *controller)
     /* Restore only the original Unit, using a measured pre-update value.
      * A missing/recreated Unit fails revalidation in the backend.
      */
-    bool rollback_uncertain = false;
     for (size_t i = 0; i < 2; ++i) {
-        if (!values[i]->update_requested ||
+        if (values[i]->rollback_unavailable || controller->unsettled[i].active ||
+            !values[i]->update_requested ||
             (values[i]->known && values[i]->applied == previous[i])) {
             continue;
         }
         values[i]->rollback_requested = true;
-        arg_cgroup_set_weight(controller->manager, &units[i], previous[i],
-                               &values[i]->rollback_error);
+        request_weight(controller, i, &units[i], previous[i], &values[i]->rollback_error);
+    }
+    /* All compensations must finish before the final two-sided observation. */
+    for (size_t i = 0; i < 2; ++i) {
         ArgCgroupUnit current;
         read_weight(controller, slices[i], &units[i], &current, values[i]);
-        values[i]->rollback_verified = values[i]->known &&
+        values[i]->rollback_verified = values[i]->rollback_requested && values[i]->known &&
                                         values[i]->applied == previous[i];
-        rollback_uncertain |= values[i]->rollback_error.result == ARG_CGROUP_RETRY &&
-                              !values[i]->rollback_verified;
+        if (controller->unsettled[i].active && values[i]->known &&
+            values[i]->applied == controller->unsettled[i].target)
+            controller->unsettled[i].active = false;
     }
-    if (values[0]->known && values[1]->known && !uncertain[0] && !uncertain[1] &&
-        !rollback_uncertain) {
-        result->verification = ARG_POLICY_MISMATCH;
+    if (values[0]->known && values[1]->known && !controller->unsettled[0].active &&
+        !controller->unsettled[1].active) {
+        bool matched = values[0]->applied == desired[0] && values[1]->applied == desired[1];
+        result->verification = matched ? ARG_POLICY_APPLIED : ARG_POLICY_MISMATCH;
         controller->pending_update = false;
-        return ARG_FAILED;
+        return matched ? ARG_OK : ARG_FAILED;
     }
     diagnose_cpu(controller);
     return ARG_BUSY;

@@ -174,6 +174,10 @@ static struct {
     bool missing_stays;
     bool timeout_applied;
     bool recreate_app;
+    bool remove_during_rollback;
+    bool recreate_during_rollback;
+    bool defer_update;
+    bool defer_rollback;
     unsigned requests;
 } fake;
 
@@ -219,6 +223,13 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
         return failure(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Recreated");
     if ((i == 2 && fake.deny_app) || (weight == 100 && fake.deny_rollback))
         return failure(error, ARG_CGROUP_DENIED, EACCES, "Denied");
+    if (i == 1 && ((weight == 325 && fake.defer_update) ||
+                   (weight == 100 && fake.defer_rollback)))
+        return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "Delayed request");
+    if (i == 1 && weight == 100) {
+        if (fake.remove_during_rollback) fake.exists[2] = false;
+        if (fake.recreate_during_rollback) ++fake.generation[2];
+    }
     if (i == 2 && fake.recreate_app) {
         ++fake.generation[i];
         return failure(error, ARG_CGROUP_RETRY, ESTALE, "Recreated");
@@ -257,6 +268,7 @@ static void reset_fake(ArgResourceController *controller)
         fake.weights[i] = 100;
     }
     controller->pending_update = false;
+    memset(controller->unsettled, 0, sizeof controller->unsettled);
     controller->result.desired = (ArgWeights){ 325, 175 };
 }
 
@@ -353,6 +365,58 @@ static void test_resource(void)
     assert(arg_resource_prepare(&controller) == ARG_BUSY);
     assert(controller.result.app.read_error.system_errno == ESTALE);
     assert(controller.result.agent.rollback_verified);
+
+    reset_fake(&controller);
+    fake.errors[1] = ARG_CGROUP_MISSING;
+    fake.deny_app = true;
+    assert(arg_resource_prepare(&controller) == ARG_FAILED);
+    assert(controller.result.verification == ARG_POLICY_MISMATCH);
+    assert(controller.result.agent.known && controller.result.agent.applied == 325);
+    assert(!controller.result.agent.previous_known &&
+           controller.result.agent.rollback_unavailable &&
+           !controller.result.agent.rollback_requested);
+    assert(controller.result.app.previous_known && controller.result.app.previous == 100);
+    ArgActivityLog *log = arg_log_create();
+    assert(log && arg_resource_log_result(&controller.result, log) == ARG_OK);
+    ArgLogEntry entry;
+    assert(arg_log_read(log, 2, &entry) == ARG_OK &&
+           strstr(entry.message, "previous cpu.weight unknown"));
+    arg_log_destroy(log);
+
+    for (int recreated = 0; recreated < 2; ++recreated) {
+        reset_fake(&controller);
+        fake.deny_app = true;
+        fake.remove_during_rollback = !recreated;
+        fake.recreate_during_rollback = recreated;
+        assert(arg_resource_prepare(&controller) == ARG_BUSY);
+        assert(controller.result.verification == ARG_POLICY_PENDING);
+        assert(!controller.result.app.known && controller.result.agent.rollback_verified);
+        assert(controller.result.app.read_error.result ==
+               (recreated ? ARG_CGROUP_RETRY : ARG_CGROUP_MISSING));
+    }
+
+    reset_fake(&controller);
+    fake.defer_update = true;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY);
+    assert(!controller.result.agent.rollback_requested);
+    assert(controller.result.app.rollback_verified && fake.weights[2] == 100);
+    unsigned requests = fake.requests;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY && fake.requests == requests);
+    assert(arg_resource_apply(&controller, (ArgPolicySelection){ARG_POLICY_TO_APP, 0}) == ARG_BUSY);
+    fake.weights[1] = 325; /* Deliver the timed-out request after compensation. */
+    fake.defer_update = false;
+    assert(arg_resource_prepare(&controller) == ARG_OK);
+
+    reset_fake(&controller);
+    fake.defer_rollback = fake.deny_app = true;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY);
+    assert(controller.result.agent.rollback_requested &&
+           !controller.result.agent.rollback_verified);
+    requests = fake.requests;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY && fake.requests == requests);
+    fake.weights[1] = 100; /* Delayed rollback must settle before reapplication. */
+    fake.defer_rollback = fake.deny_app = false;
+    assert(arg_resource_prepare(&controller) == ARG_OK);
 
     assert(unlinkat(parent, "cgroup.controllers", 0) == 0);
     close(parent);

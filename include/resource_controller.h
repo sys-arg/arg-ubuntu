@@ -14,6 +14,9 @@ typedef enum {
 typedef struct {
     bool known;
     uint64_t applied;
+    bool previous_known;
+    uint64_t previous;
+    bool rollback_unavailable; /* ENOENT repair had no measurable prior value. */
     bool update_requested;
     bool rollback_requested;
     bool rollback_verified;
@@ -52,6 +55,8 @@ void arg_resource_destroy(ArgResourceController *controller);
  * through get(), including per-slice rollback results. Never changes PID/scope
  * lifecycle. A new desired request is rejected with BUSY while Pending after a
  * previous update; prepare() can retry the same desired idempotently.
+ * RETRY writes are observed at their requested target before further writes;
+ * uncertain updates are not compensated with a competing rollback request.
  */
 ArgResult arg_resource_apply(ArgResourceController *controller,
                              ArgPolicySelection selection);
