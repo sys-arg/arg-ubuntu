@@ -14,6 +14,7 @@
 
 #include "layout.h"
 #include "menu.h"
+#include "screens.h"
 #include "theme.h"
 #include "tui.h"
 
@@ -42,15 +43,15 @@ static const char *const help_lines[] = {
 
 enum { HELP_COUNT = sizeof(help_lines) / sizeof(help_lines[0]) };
 
-static int draw_text(int row, int column, int columns, const char *text)
+static int draw_text_n(int row, int column, int columns, const char *text, size_t length)
 {
     mbstate_t state = {0};
     wchar_t buffer[4097];
     size_t count = 0;
     int used = 0;
-    while (*text && count + 1 < sizeof(buffer) / sizeof(buffer[0])) {
+    while (length && count + 1 < sizeof(buffer) / sizeof(buffer[0])) {
         wchar_t ch;
-        size_t bytes = mbrtowc(&ch, text, MB_CUR_MAX, &state);
+        size_t bytes = mbrtowc(&ch, text, length, &state);
         if (bytes == (size_t)-1 || bytes == (size_t)-2) {
             state = (mbstate_t){0};
             ch = L'?';
@@ -69,12 +70,18 @@ static int draw_text(int row, int column, int columns, const char *text)
             used += width;
         }
         text += bytes;
+        length -= bytes;
     }
     if (count) {
         buffer[count] = L'\0';
         mvaddnwstr(row, column, buffer, (int)count);
     }
     return used;
+}
+
+static int draw_text(int row, int column, int columns, const char *text)
+{
+    return draw_text_n(row, column, columns, text, strlen(text));
 }
 
 static void draw_menu(const ArgLayout *layout, const TuiState *state)
@@ -157,34 +164,73 @@ static void draw_log(const ArgLayout *layout, const TuiState *state,
     }
 }
 
-static const char *exit_status(const ArgTuiSnapshot *snapshot)
+typedef struct {
+    int row;
+    int columns;
+    size_t top;
+    size_t height;
+} ScreenViewport;
+
+static size_t feature_height(const ArgLayout *layout)
 {
-    if (snapshot) {
-        switch (snapshot->exit.request.state) {
-        case ARG_REQUEST_PENDING:
-            return " / Exit pending";
-        case ARG_REQUEST_PARTIAL:
-            return " / Exit partially complete";
-        case ARG_REQUEST_FAILED:
-            return " / Exit failed";
-        default:
-            break;
-        }
+    int height = layout->activity.height + layout->menu.height;
+    return height > 1 ? (size_t)(height - 1) : (size_t)height;
+}
+
+static void draw_feature_row(void *context, size_t row, bool selected, bool description,
+                             const char *text, size_t bytes)
+{
+    const ScreenViewport *viewport = context;
+    if (row < viewport->top || row - viewport->top >= viewport->height)
+        return;
+    int y = viewport->row + (int)(row - viewport->top);
+    arg_theme_row(y, viewport->columns, selected);
+    if (description)
+        arg_theme_description(selected);
+    draw_text_n(y, 0, viewport->columns, text, bytes);
+}
+
+static void draw_feature(const ArgLayout *layout, const Screens *screens,
+                         const ArgTuiSnapshot *snapshot)
+{
+    ScreenView measured = {.columns = (size_t)layout->columns};
+    screens_view(screens, snapshot, &measured);
+    size_t height = feature_height(layout);
+    ScreenViewport viewport = {
+        .row = layout->activity.row, .columns = layout->columns,
+        .top = screens_top(screens, &measured, height), .height = height,
+    };
+    ScreenView rendered = {.columns = measured.columns, .draw = draw_feature_row,
+                           .context = &viewport};
+    screens_view(screens, snapshot, &rendered);
+    if (layout->activity.height + layout->menu.height > 1) {
+        int footer = viewport.row + (int)height;
+        arg_theme_row(footer, layout->columns, 0);
+        draw_text(footer, 0, layout->columns, screens->page == SCREEN_SETUP ?
+                  "Enter: Choose  PgUp/PgDn: Scroll" : "Esc: Back  PgUp/PgDn: Scroll");
     }
-    return "";
 }
 
 static void draw_screen(const ArgLayout *layout, const TuiState *state,
-                        const ArgActivityLog *log, const ArgTuiSnapshot *snapshot)
+                        const ArgActivityLog *log, const ArgTuiSnapshot *snapshot,
+                        const Screens *screens)
 {
     erase();
-    char status[64];
+    char status[96];
     snprintf(status, sizeof(status), "ARG / %s / %s",
-             state->in_menu_detail ? arg_menu[state->selected].name : "Main",
+             snapshot ? screens_title(screens, snapshot) :
+             (state->in_menu_detail ? arg_menu[state->selected].name : "Main"),
              mode_names[layout->mode]);
     arg_theme_row(0, layout->columns, 0);
     int used = draw_text(0, 0, layout->columns, status);
-    draw_text(0, used, layout->columns - used, exit_status(snapshot));
+    if (snapshot)
+        draw_text(0, used, layout->columns - used, screens_exit_status(screens, &snapshot->exit));
+
+    if (snapshot && screens->page != SCREEN_MAIN) {
+        draw_feature(layout, screens, snapshot);
+        refresh();
+        return;
+    }
 
     int row = layout->activity.row;
     if (layout->activity.height > 1) {
@@ -248,15 +294,24 @@ static void scroll_help(TuiState *state, int height, int key)
     }
 }
 
-static bool handle_key(TuiState *state, const ArgLayout *layout,
-                       ArgActivityLog *log, int key, ArgCommandHandler handler,
-                       void *context, bool legacy_exit)
+static void move_main(TuiState *state, const ArgLayout *layout,
+                      ArgActivityLog *log, int key)
+{
+    if (key == KEY_PPAGE || key == KEY_NPAGE)
+        scroll_log(state, log, content_rows(layout), key);
+    else
+        state->selected = arg_menu_move(state->selected, key);
+}
+
+static bool handle_legacy_key(TuiState *state, const ArgLayout *layout,
+                              ArgActivityLog *log, int key, ArgCommandHandler handler,
+                              void *context)
 {
     if (key == 27) {
         state->in_menu_detail = false;
     } else if (!state->in_menu_detail) {
-        if (key == KEY_ENTER || key == '\n' || key == '\r') {
-            if (legacy_exit && state->selected == MENU_EXIT) {
+        if (screen_enter(key)) {
+            if (state->selected == MENU_EXIT) {
                 ArgCommand command = {.type = ARG_COMMAND_EXIT};
                 if (!handler || handler(context, &command) == ARG_OK) {
                     return true;
@@ -265,10 +320,8 @@ static bool handle_key(TuiState *state, const ArgLayout *layout,
                 state->in_menu_detail = true;
                 state->help_top = 0;
             }
-        } else if (key == KEY_PPAGE || key == KEY_NPAGE) {
-            scroll_log(state, log, content_rows(layout), key);
         } else {
-            state->selected = arg_menu_move(state->selected, key);
+            move_main(state, layout, log, key);
         }
     } else if (state->selected == MENU_HELP) {
         scroll_help(state, content_rows(layout), key);
@@ -352,7 +405,9 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
         timeout(INPUT_INTERVAL_MS);
         arg_theme_init();
         TuiState state = {.follow_log = true};
+        Screens screens = {0};
         bool redraw = true;
+        int pending_key = ERR;
         uint64_t rendered_sequence = 0;
         uint64_t rendered_revision = 0;
         ArgLayout layout = {0};
@@ -374,6 +429,7 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                     redraw = true;
                 }
                 if (released) {
+                    pending_key = ERR;
                     if (handoff.id != released || handoff.phase == ARG_TTY_IDLE)
                         break;
                     if (!restored && handoff.phase == ARG_TTY_RESTORE_REQUESTED) {
@@ -386,6 +442,7 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                     continue;
                 }
                 if (handoff.phase == ARG_TTY_RELEASE_REQUESTED) {
+                    pending_key = ERR;
                     if (release_terminal(controller, handoff.id, &released) != ARG_OK)
                         break;
                     continue;
@@ -396,6 +453,16 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                     result = ARG_OK;
                     break;
                 }
+                if (screens_sync(&screens, snapshot)) {
+                    /* A queued confirmation belongs to the previous view. */
+                    pending_key = ERR;
+                    redraw = true;
+                }
+                if (screens.discard_input) {
+                    /* Discard buffered keys for the old choices before showing the new ones. */
+                    flushinp();
+                    screens.discard_input = false;
+                }
             }
             uint64_t revision = snapshot ? snapshot->revision : 0;
             if (redraw || rendered_sequence != arg_log_sequence(log) ||
@@ -403,20 +470,40 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                 int rows, columns;
                 getmaxyx(stdscr, rows, columns);
                 layout = arg_layout_compute(rows, columns);
-                draw_screen(&layout, &state, log, snapshot);
+                draw_screen(&layout, &state, log, snapshot, &screens);
                 rendered_sequence = arg_log_sequence(log);
                 rendered_revision = revision;
+            }
+            if (snapshot && pending_key != ERR) {
+                int key = pending_key;
+                pending_key = ERR;
+                if (screens.page != SCREEN_MAIN)
+                    screens_key(&screens, snapshot, controller, key, (size_t)layout.columns,
+                                feature_height(&layout));
+                else if (screen_enter(key))
+                    screens_open(&screens, state.selected);
+                else
+                    move_main(&state, &layout, log, key);
+                /* A mutating callback may have invalidated the snapshot. */
+                redraw = true;
+                continue;
             }
             int key = getch();
             if (key == ERR) {
                 if (terminal_lost(0)) {
                     break;
                 }
-            } else if (key != KEY_RESIZE &&
-                       handle_key(&state, &layout, log, key, handler, context,
-                                  !controller)) {
-                result = ARG_OK;
-                break;
+            } else if (key != KEY_RESIZE) {
+                if (snapshot) {
+                    /* Pump again before dispatching a key that waited in getch. */
+                    pending_key = key;
+                    redraw = false;
+                    continue;
+                }
+                if (handle_legacy_key(&state, &layout, log, key, handler, context)) {
+                    result = ARG_OK;
+                    break;
+                }
             }
             redraw = key != ERR;
         }
