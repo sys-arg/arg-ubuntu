@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "cgroup_manager.h"
+#include "cgroup_manager_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1059,6 +1060,16 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
                                      const ArgCgroupUnit *expected,
                                      uint64_t weight, ArgCgroupError *error)
 {
+    bool sent;
+    return arg_cgroup_set_weight_tracked(manager, expected, weight, &sent, error);
+}
+
+ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, uint64_t weight, bool *may_have_sent,
+    ArgCgroupError *error)
+{
+    if (!may_have_sent) return ARG_CGROUP_INVALID;
+    *may_have_sent = false;
     if (!error) {
         return ARG_CGROUP_INVALID;
     }
@@ -1087,6 +1098,7 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
         r = sd_bus_message_close_container(message);
     }
     if (r >= 0) {
+        *may_have_sent = true;
         r = sd_bus_call(manager->bus, message, 0, &bus_error, NULL);
     }
     result = r < 0 ? bus_result(error, r, &bus_error) :
