@@ -1,0 +1,367 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "resource_controller.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <linux/magic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+
+struct ArgResourceController {
+    ArgCgroupManager *manager;
+    const ArgStateIo *state;
+    int root;
+    bool pending_update;
+    ArgPolicyResult result;
+};
+
+static const char *const slices[] = { "arg-agent.slice", "arg-app.slice" };
+
+static ArgCgroupResult failure(ArgCgroupError *error, ArgCgroupResult result,
+                               int number, const char *message)
+{
+    *error = (ArgCgroupError){ .result = result, .system_errno = number };
+    snprintf(error->message, sizeof error->message, "%s", message);
+    return result;
+}
+
+static bool same_unit(const ArgCgroupUnit *left, const ArgCgroupUnit *right)
+{
+    return left->owned && right->owned && left->device == right->device &&
+           left->inode == right->inode &&
+           memcmp(left->invocation_id, right->invocation_id, 16) == 0 &&
+           strcmp(left->control_group, right->control_group) == 0;
+}
+
+static ArgCgroupResult observe_owned(ArgResourceController *controller,
+                                     const char *name, ArgCgroupUnit *unit,
+                                     ArgCgroupError *error)
+{
+    ArgCgroupResult result = arg_cgroup_observe(controller->manager, name, unit, error);
+    if (result == ARG_CGROUP_OK && (!unit->owned || unit->delegate)) {
+        return failure(error, ARG_CGROUP_NOT_OWNED, EPERM, "Slice ownership");
+    }
+    return result;
+}
+
+/* The second observation also distinguishes a missing file from a removed Unit.
+ * expected, when supplied, pins this read to the transaction's original Unit.
+ */
+static bool read_weight(ArgResourceController *controller, const char *name,
+                         const ArgCgroupUnit *expected, ArgCgroupUnit *observed,
+                         ArgPolicySliceResult *out)
+{
+    out->known = false;
+    ArgCgroupResult result = observe_owned(controller, name, observed, &out->read_error);
+    if (result != ARG_CGROUP_OK) {
+        return false;
+    }
+    if (expected && !same_unit(expected, observed)) {
+        failure(&out->read_error, ARG_CGROUP_RETRY, ESTALE, "Slice recreated");
+        return false;
+    }
+    uint64_t weight;
+    errno = 0;
+    result = arg_cgroup_read_weight(controller->root, observed->control_group, &weight);
+    int number = errno;
+    ArgCgroupUnit current;
+    ArgCgroupError error;
+    ArgCgroupResult check = observe_owned(controller, name, &current, &error);
+    if (check != ARG_CGROUP_OK) {
+        out->read_error = error;
+        return false;
+    }
+    if (!same_unit(observed, &current)) {
+        failure(&out->read_error, ARG_CGROUP_RETRY, ESTALE, "Slice changed during read");
+        return false;
+    }
+    if (result != ARG_CGROUP_OK) {
+        failure(&out->read_error, result, number, "cpu.weight observation");
+        return false;
+    }
+    out->known = true;
+    out->applied = weight;
+    failure(&out->read_error, ARG_CGROUP_OK, 0, "Kernel weight observed");
+    return true;
+}
+
+static void diagnose_cpu(ArgResourceController *controller)
+{
+    ArgCgroupUnit parent;
+    ArgCgroupError error;
+    if (observe_owned(controller, "arg.slice", &parent, &error) != ARG_CGROUP_OK) {
+        return;
+    }
+    int directory = openat(controller->root, parent.control_group + 1,
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) {
+        return;
+    }
+    int fd = openat(directory, "cgroup.controllers", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(directory);
+    if (fd < 0) {
+        return;
+    }
+    FILE *file = fdopen(fd, "r");
+    if (!file) {
+        close(fd);
+        return;
+    }
+    char line[4096];
+    if (fgets(line, sizeof line, file) && strchr(line, '\n')) {
+        controller->result.cpu_available_known = true;
+        char *save;
+        for (char *word = strtok_r(line, " \t\n", &save); word;
+             word = strtok_r(NULL, " \t\n", &save)) {
+            if (strcmp(word, "cpu") == 0) {
+                controller->result.cpu_available = true;
+            }
+        }
+    }
+    fclose(file);
+}
+
+/* ensure_slices may stop at the first absent CPU interface. Repair only the
+ * same, observed-owned Unit's missing weight, then continue partial creation.
+ */
+static bool prepare_slices(ArgResourceController *controller)
+{
+    const char *const names[] = { "arg.slice", slices[0], slices[1] };
+    uint64_t weights[] = { 100, controller->result.desired.agent,
+                         controller->result.desired.app };
+    for (size_t attempt = 0; attempt < 4; ++attempt) {
+        ArgCgroupResult result = arg_cgroup_ensure_slices(controller->manager, 100,
+                                controller->result.desired,
+                                &controller->result.preparation_error);
+        if (result == ARG_CGROUP_OK) {
+            return true;
+        }
+        if (result != ARG_CGROUP_MISSING ||
+            controller->result.preparation_error.system_errno != ENOENT) {
+            return false;
+        }
+        bool repaired = false;
+        for (size_t i = 0; i < 3; ++i) {
+            ArgPolicySliceResult value = {0};
+            ArgCgroupUnit unit = {0};
+            if (!read_weight(controller, names[i], NULL, &unit, &value) &&
+                unit.owned && value.read_error.result == ARG_CGROUP_MISSING &&
+                value.read_error.system_errno == ENOENT) {
+                ArgCgroupError error;
+                controller->pending_update = true;
+                arg_cgroup_set_weight(controller->manager, &unit, weights[i], &error);
+                if (i > 0) {
+                    ArgPolicySliceResult *slice = i == 1 ? &controller->result.agent :
+                                                         &controller->result.app;
+                    slice->update_requested = true;
+                    slice->update_error = error;
+                } else if (error.result != ARG_CGROUP_OK) {
+                    controller->result.preparation_error = error;
+                }
+                ArgCgroupUnit current;
+                if (read_weight(controller, names[i], &unit, &current, &value) &&
+                    value.applied == weights[i]) {
+                    repaired = true;
+                }
+            }
+        }
+        if (!repaired) {
+            diagnose_cpu(controller);
+            return false;
+        }
+    }
+    return false;
+}
+
+ArgResult arg_resource_create(ArgCgroupManager *manager, const ArgStateIo *state,
+                              ArgResourceController **out)
+{
+    if (!manager || !state || !out) {
+        return ARG_INVALID;
+    }
+    ArgResourceController *controller = calloc(1, sizeof *controller);
+    if (!controller) {
+        return ARG_FAILED;
+    }
+    controller->root = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct statfs filesystem;
+    if (controller->root < 0 || fstatfs(controller->root, &filesystem) < 0 ||
+        filesystem.f_type != CGROUP2_SUPER_MAGIC) {
+        arg_resource_destroy(controller);
+        return ARG_UNAVAILABLE;
+    }
+    ArgResult result = arg_policy_load(state, &controller->result.desired_selection);
+    if (result != ARG_OK) {
+        arg_resource_destroy(controller);
+        return result;
+    }
+    controller->manager = manager;
+    controller->state = state;
+    arg_policy_weights(controller->result.desired_selection, &controller->result.desired);
+    controller->result.verification = ARG_POLICY_PENDING;
+    *out = controller;
+    return ARG_OK;
+}
+
+void arg_resource_destroy(ArgResourceController *controller)
+{
+    if (controller) {
+        if (controller->root >= 0) {
+            close(controller->root);
+        }
+        free(controller);
+    }
+}
+
+ArgResult arg_resource_get(const ArgResourceController *controller, ArgPolicyResult *out)
+{
+    if (!controller || !out) {
+        return ARG_INVALID;
+    }
+    *out = controller->result;
+    return ARG_OK;
+}
+
+ArgResult arg_resource_log_result(const ArgPolicyResult *result, ArgActivityLog *log)
+{
+    if (!result || !log || result->verification < ARG_POLICY_PENDING ||
+        result->verification > ARG_POLICY_MISMATCH) {
+        return ARG_INVALID;
+    }
+    const char *states[] = { "Pending", "Applied", "Mismatch" };
+    char message[1400];
+    ArgLogEntry entry = { .timestamp = time(NULL),
+        .level = result->verification == ARG_POLICY_APPLIED ? ARG_LOG_INFO :
+                                                            ARG_LOG_WARNING };
+    snprintf(message, sizeof message,
+        "Weight %s desired=%" PRIu64 "/%" PRIu64
+        " prepare=%d errno=%d %.255s cpu=%s",
+        states[result->verification], result->desired.agent, result->desired.app,
+        result->preparation_error.result, result->preparation_error.system_errno,
+        result->preparation_error.message, result->cpu_available_known ?
+        (result->cpu_available ? "available" : "unavailable") : "unknown");
+    entry.message = message;
+    ArgResult status = arg_log_append(log, &entry);
+    const ArgPolicySliceResult *values[] = { &result->agent, &result->app };
+    for (size_t i = 0; i < 2 && status == ARG_OK; ++i) {
+        const ArgPolicySliceResult *value = values[i];
+        char applied[32] = "Unknown";
+        if (value->known) snprintf(applied, sizeof applied, "%" PRIu64, value->applied);
+        snprintf(message, sizeof message,
+            "%s applied=%s read=%d errno=%d %.255s"
+            " update_requested=%d update=%d errno=%d %.255s"
+            " rollback_requested=%d rollback_verified=%d rollback=%d errno=%d %.255s",
+            slices[i], applied, value->read_error.result,
+            value->read_error.system_errno, value->read_error.message,
+            value->update_requested, value->update_error.result,
+            value->update_error.system_errno, value->update_error.message,
+            value->rollback_requested, value->rollback_verified,
+            value->rollback_error.result, value->rollback_error.system_errno,
+            value->rollback_error.message);
+        status = arg_log_append(log, &entry);
+    }
+    return status;
+}
+
+ArgResult arg_resource_prepare(ArgResourceController *controller)
+{
+    if (!controller) {
+        return ARG_INVALID;
+    }
+    ArgPolicyResult *result = &controller->result;
+    result->agent = (ArgPolicySliceResult){0};
+    result->app = (ArgPolicySliceResult){0};
+    result->cpu_available_known = false;
+    result->cpu_available = false;
+    result->verification = ARG_POLICY_PENDING;
+    bool prepared = prepare_slices(controller);
+    ArgPolicySliceResult *values[] = { &result->agent, &result->app };
+    ArgCgroupUnit units[2];
+    uint64_t desired[] = { result->desired.agent, result->desired.app };
+    bool readable = true;
+    for (size_t i = 0; i < 2; ++i) {
+        if (!read_weight(controller, slices[i], NULL, &units[i], values[i])) {
+            readable = false;
+        }
+    }
+    if (!prepared || !readable) {
+        diagnose_cpu(controller);
+        return ARG_BUSY;
+    }
+    uint64_t previous[] = { values[0]->applied, values[1]->applied };
+    bool uncertain[2] = {false, false};
+    for (size_t i = 0; i < 2; ++i) {
+        if (previous[i] == desired[i]) {
+            continue;
+        }
+        values[i]->update_requested = true;
+        controller->pending_update = true;
+        ArgCgroupResult request = arg_cgroup_set_weight(controller->manager, &units[i],
+                                     desired[i], &values[i]->update_error);
+        uncertain[i] = request == ARG_CGROUP_RETRY;
+        if (request != ARG_CGROUP_OK && request != ARG_CGROUP_RETRY) {
+            break;
+        }
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        ArgCgroupUnit current;
+        read_weight(controller, slices[i], &units[i], &current, values[i]);
+    }
+    if (values[0]->known && values[1]->known &&
+        values[0]->applied == desired[0] && values[1]->applied == desired[1]) {
+        result->verification = ARG_POLICY_APPLIED;
+        controller->pending_update = false;
+        return ARG_OK;
+    }
+    /* Restore only the original Unit, using a measured pre-update value.
+     * A missing/recreated Unit fails revalidation in the backend.
+     */
+    bool rollback_uncertain = false;
+    for (size_t i = 0; i < 2; ++i) {
+        if (!values[i]->update_requested ||
+            (values[i]->known && values[i]->applied == previous[i])) {
+            continue;
+        }
+        values[i]->rollback_requested = true;
+        arg_cgroup_set_weight(controller->manager, &units[i], previous[i],
+                               &values[i]->rollback_error);
+        ArgCgroupUnit current;
+        read_weight(controller, slices[i], &units[i], &current, values[i]);
+        values[i]->rollback_verified = values[i]->known &&
+                                        values[i]->applied == previous[i];
+        rollback_uncertain |= values[i]->rollback_error.result == ARG_CGROUP_RETRY &&
+                              !values[i]->rollback_verified;
+    }
+    if (values[0]->known && values[1]->known && !uncertain[0] && !uncertain[1] &&
+        !rollback_uncertain) {
+        result->verification = ARG_POLICY_MISMATCH;
+        controller->pending_update = false;
+        return ARG_FAILED;
+    }
+    diagnose_cpu(controller);
+    return ARG_BUSY;
+}
+
+ArgResult arg_resource_apply(ArgResourceController *controller,
+                             ArgPolicySelection selection)
+{
+    ArgWeights weights;
+    if (!controller || arg_policy_weights(selection, &weights) != ARG_OK) {
+        return ARG_INVALID;
+    }
+    if (controller->pending_update) {
+        return ARG_BUSY;
+    }
+    ArgResult result = arg_policy_save(controller->state, selection);
+    if (result != ARG_OK) {
+        return result;
+    }
+    controller->result.desired_selection = selection;
+    controller->result.desired = weights;
+    return arg_resource_prepare(controller);
+}
