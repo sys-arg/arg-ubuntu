@@ -178,6 +178,10 @@ static struct {
     bool recreate_during_rollback;
     bool defer_update;
     bool defer_rollback;
+    bool prewrite_retry;
+    bool replace_during_repair;
+    bool defer_parent;
+    unsigned writes[3];
     unsigned requests;
 } fake;
 
@@ -212,12 +216,18 @@ ArgCgroupResult arg_cgroup_read_weight(int root, const char *path, uint64_t *out
     return ARG_CGROUP_OK;
 }
 
-ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
+ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
                                      const ArgCgroupUnit *unit,
-                                     uint64_t weight, ArgCgroupError *error)
+                                     uint64_t weight, bool *may_have_sent,
+                                     ArgCgroupError *error)
 {
     (void)manager;
     int i = fake_index(unit->name);
+    *may_have_sent = false;
+    if (fake.prewrite_retry)
+        return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "GetUnit timed out before write");
+    *may_have_sent = true;
+    ++fake.writes[i];
     ++fake.requests;
     if (unit->invocation_id[0] != fake.generation[i])
         return failure(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Recreated");
@@ -226,6 +236,13 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
     if (i == 1 && ((weight == 325 && fake.defer_update) ||
                    (weight == 100 && fake.defer_rollback)))
         return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "Delayed request");
+    if (i == 0 && fake.defer_parent)
+        return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "Delayed parent request");
+    if (i == 2 && fake.replace_during_repair) {
+        ++fake.generation[1];
+        fake.errors[1] = ARG_CGROUP_OK;
+        fake.weights[1] = 325;
+    }
     if (i == 1 && weight == 100) {
         if (fake.remove_during_rollback) fake.exists[2] = false;
         if (fake.recreate_during_rollback) ++fake.generation[2];
@@ -417,6 +434,49 @@ static void test_resource(void)
     fake.weights[1] = 100; /* Delayed rollback must settle before reapplication. */
     fake.defer_rollback = fake.deny_app = false;
     assert(arg_resource_prepare(&controller) == ARG_OK);
+
+    reset_fake(&controller);
+    fake.prewrite_retry = true;
+    assert(arg_resource_prepare(&controller) == ARG_FAILED);
+    assert(fake.requests == 0 && !controller.unsettled[0].active &&
+           !controller.unsettled[1].active);
+    fake.prewrite_retry = false;
+    assert(arg_resource_prepare(&controller) == ARG_OK && fake.requests == 2);
+
+    reset_fake(&controller);
+    fake.errors[1] = fake.errors[2] = ARG_CGROUP_MISSING;
+    fake.defer_update = true;
+    fake.replace_during_repair = true;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY);
+    assert(controller.unsettled[0].active && !controller.result.agent.known);
+    assert(controller.result.verification == ARG_POLICY_PENDING);
+    assert(arg_resource_apply(&controller, (ArgPolicySelection){ARG_POLICY_TO_APP, 0}) ==
+           ARG_BUSY);
+    assert(fake.writes[1] == 1);
+    assert(arg_resource_prepare(&controller) == ARG_BUSY && fake.writes[1] == 1);
+
+    reset_fake(&controller);
+    fake.errors[1] = fake.errors[2] = ARG_CGROUP_MISSING;
+    fake.defer_update = true;
+    assert(arg_resource_prepare(&controller) == ARG_BUSY);
+    assert(fake.writes[1] == 1 && fake.writes[2] == 1);
+    assert(arg_resource_prepare(&controller) == ARG_BUSY && fake.writes[1] == 1);
+    fake.errors[1] = ARG_CGROUP_OK;
+    fake.weights[1] = 325;
+    assert(arg_resource_prepare(&controller) == ARG_OK && fake.writes[1] == 1);
+
+    for (int app_missing = 0; app_missing < 2; ++app_missing) {
+        reset_fake(&controller);
+        fake.errors[0] = ARG_CGROUP_MISSING;
+        if (app_missing) fake.errors[2] = ARG_CGROUP_MISSING;
+        fake.defer_parent = true;
+        assert(arg_resource_prepare(&controller) == ARG_BUSY);
+        assert(controller.unsettled[2].active && fake.writes[0] == 1);
+        assert(arg_resource_prepare(&controller) == ARG_BUSY && fake.writes[0] == 1);
+        fake.errors[0] = ARG_CGROUP_OK;
+        fake.weights[0] = 100;
+        assert(arg_resource_prepare(&controller) == ARG_OK && fake.writes[0] == 1);
+    }
 
     assert(unlinkat(parent, "cgroup.controllers", 0) == 0);
     close(parent);

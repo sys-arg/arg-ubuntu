@@ -8,6 +8,11 @@
  * boundaries with an isolated peer. Product callers use the public header.
  */
 #include "../src/cgroup_manager.c"
+/* Also exercise the policy caller across the real sd-bus mutation boundary. */
+#include "../src/state_io.c"
+#include "../src/policy_manager.c"
+#include "../src/logger.c"
+#include "../src/resource_controller.c"
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -469,9 +474,18 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
     assert(elapsed >= 0.04 && elapsed < 5.0);
     assert(memcmp(&unchanged, &scope, sizeof scope) == 0);
     assert_timeout(arg_cgroup_stop(manager, &scope, &error), &error);
-    assert_timeout(arg_cgroup_set_weight(manager, &scope, 555, &error), &error);
+    bool may_have_sent = true;
+    assert_timeout(arg_cgroup_set_weight_tracked(manager, &scope, 555,
+                                                &may_have_sent, &error), &error);
+    assert(!may_have_sent);
+    ArgResourceController policy = { .manager = manager, .root = manager->root_fd,
+                                    .result.desired = {100, 100} };
+    request_weight(&policy, 0, &scope, 555, &error);
+    assert(error.result == ARG_CGROUP_RETRY && !policy.unsettled[0].active);
     assert(state->stops == stops && state->sets == sets);
     state->omit_get_reply = false;
+    for (int i = 0; i < 3; ++i) assert(arg_resource_prepare(&policy) == ARG_OK);
+    assert(state->sets == sets);
 
     state->omit_property_reply = true;
     assert_timeout(arg_cgroup_observe(manager, scope.name, &unchanged, &error),
@@ -480,7 +494,9 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
     state->omit_property_reply = false;
 
     state->omit_set_reply = true;
-    assert_timeout(arg_cgroup_set_weight(manager, &scope, 555, &error), &error);
+    assert_timeout(arg_cgroup_set_weight_tracked(manager, &scope, 555,
+                                                &may_have_sent, &error), &error);
+    assert(may_have_sent);
     assert(state->sets == sets + 1 && state->requested_weight == 555);
     state->omit_set_reply = false;
     ArgCgroupSample sample;
