@@ -28,10 +28,10 @@ static char run_path[512];
 static char users_path[512];
 static char runtime_path[512];
 static struct stat system_dirs[2];
+static const struct stat *foreign_directory;
+static const char *fail_strdup_path;
 
-/* Test executable interposition. The product object still uses the fixed
- * /run path. Only that open and the two fixture system owners are simulated.
- */
+/* The test executable redirects the fixed /run path and simulates ownership. */
 int open(const char *path, int flags, ...)
 {
     mode_t mode = 0;
@@ -57,8 +57,22 @@ int fstat(int fd, struct stat *info)
                 info->st_ino == system_dirs[i].st_ino)
                 info->st_uid = 0;
         }
+        if (foreign_directory != NULL && info->st_dev == foreign_directory->st_dev &&
+            info->st_ino == foreign_directory->st_ino)
+            info->st_uid = geteuid() == 0 ? 1 : 0;
     }
     return result;
+}
+
+char *strdup(const char *value)
+{
+    if (fail_strdup_path != NULL && strcmp(value, fail_strdup_path) == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t size = strlen(value) + 1;
+    char *copy = malloc(size);
+    return copy == NULL ? NULL : memcpy(copy, value, size);
 }
 
 static int remove_entry(const char *path, const struct stat *info, int type,
@@ -144,6 +158,30 @@ static unsigned count_open_fds(void)
     return count;
 }
 
+static void check_apps_root(const ArgStateIo *io, const char *expected,
+                            char **path, int *fd)
+{
+    assert(arg_state_apps_root(io, path, fd) == ARG_OK);
+    assert((*path)[0] == '/' && strcmp(*path, expected) == 0);
+    struct stat named, opened;
+    assert(lstat(*path, &named) == 0 && fstat(*fd, &opened) == 0);
+    assert(S_ISDIR(named.st_mode) && S_ISDIR(opened.st_mode));
+    assert(named.st_dev == opened.st_dev && named.st_ino == opened.st_ino);
+    int flags = fcntl(*fd, F_GETFD);
+    assert(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+}
+
+static void assert_apps_root(const ArgStateIo *io, const char *base,
+                             const char *name)
+{
+    char expected[1024], *path;
+    int fd;
+    make_path(expected, sizeof(expected), base, name);
+    check_apps_root(io, expected, &path, &fd);
+    free(path);
+    assert(close(fd) == 0);
+}
+
 static void test_paths(void)
 {
     ArgStateIo *io;
@@ -153,6 +191,12 @@ static void test_paths(void)
     assert(arg_state_io_open(&io) == ARG_OK);
     assert_private_dir(fixture, ".local/state/arg/instances");
     assert_private_dir(fixture, ".local/share/arg/apps");
+    assert_apps_root(io, fixture, ".local/share/arg/apps");
+    char changed_home[1024];
+    make_path(changed_home, sizeof(changed_home), fixture, "changed-home");
+    assert(setenv("HOME", changed_home, 1) == 0);
+    assert_apps_root(io, fixture, ".local/share/arg/apps");
+    assert(setenv("HOME", fixture, 1) == 0);
     arg_state_io_close(io);
 
     assert(setenv("XDG_STATE_HOME", "relative", 1) == 0);
@@ -163,10 +207,16 @@ static void test_paths(void)
     assert(arg_state_io_open(&io) == ARG_INVALID && io == NULL);
     assert(setenv("HOME", fixture, 1) == 0);
     assert(arg_state_io_open(&io) == ARG_OK);
+    assert_apps_root(io, fixture, ".local/share/arg/apps");
     assert(arg_state_write(io, ARG_STATE_ROOT, "fallback", "", 0) == ARG_OK);
     char path[1024];
     make_path(path, sizeof(path), fixture, ".local/state/arg/fallback");
     assert_bytes(open(path, O_RDONLY), "");
+    arg_state_io_close(io);
+
+    assert(setenv("XDG_DATA_HOME", "relative-data", 1) == 0);
+    assert(arg_state_io_open(&io) == ARG_OK);
+    assert_apps_root(io, fixture, ".local/share/arg/apps");
     arg_state_io_close(io);
 
     make_path(path, sizeof(path), fixture, "unused/../state");
@@ -182,6 +232,7 @@ static void test_paths(void)
     assert_private_dir(state, "arg");
     assert_private_dir(state, "arg/instances");
     assert_private_dir(data, "arg/apps");
+    assert_apps_root(io, data, "arg/apps");
     arg_state_io_close(io);
 
     make_path(path, sizeof(path), state, "arg");
@@ -313,6 +364,150 @@ static void fail_syscall_with_errno(unsigned syscall_number, unsigned error)
 static void fail_syscall(unsigned syscall_number)
 {
     fail_syscall_with_errno(syscall_number, EACCES);
+}
+
+static void assert_apps_root_error(const ArgStateIo *io, ArgResult expected)
+{
+    char sentinel;
+    char *path = &sentinel;
+    int fd = 42;
+    assert(arg_state_apps_root(io, &path, &fd) == expected);
+    assert(path == NULL && fd == -1);
+}
+
+static void test_apps_root_outputs(void)
+{
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    assert_apps_root_error(NULL, ARG_INVALID);
+    char sentinel;
+    char *path = &sentinel;
+    int fd = 42;
+    assert(arg_state_apps_root(io, NULL, &fd) == ARG_INVALID && fd == -1);
+    assert(arg_state_apps_root(io, &path, NULL) == ARG_INVALID && path == NULL);
+
+    char expected[1024], *other_path;
+    int other_fd;
+    make_path(expected, sizeof(expected), data, "arg/apps");
+    pid_t pid = fork();
+    if (pid == 0) {
+        char changed[1024];
+        make_path(changed, sizeof(changed), fixture, "unrelated");
+        assert(setenv("HOME", changed, 1) == 0);
+        assert(setenv("XDG_DATA_HOME", changed, 1) == 0);
+        unsigned baseline = count_open_fds();
+        for (unsigned i = 0; i < 16; ++i) {
+            check_apps_root(io, expected, &path, &fd);
+            check_apps_root(io, expected, &other_path, &other_fd);
+            assert(path != other_path && fd != other_fd);
+            free(path);
+            assert(close(fd) == 0);
+            assert(strcmp(other_path, expected) == 0 && fcntl(other_fd, F_GETFD) >= 0);
+            free(other_path);
+            assert(close(other_fd) == 0);
+            assert(count_open_fds() == baseline);
+        }
+        _exit(0);
+    }
+    wait_success(pid);
+
+    check_apps_root(io, expected, &path, &fd);
+    free(path);
+    assert(close(fd) == 0);
+    assert(arg_state_write(io, ARG_STATE_APPS, "apps-root-marker", "ok", 2)
+           == ARG_OK);
+    assert_state(io, ARG_STATE_APPS, "apps-root-marker", "ok");
+    check_apps_root(io, expected, &path, &fd);
+    arg_state_io_close(io);
+    assert(strcmp(path, expected) == 0);
+    assert_bytes(openat(fd, "apps-root-marker", O_RDONLY | O_NOFOLLOW), "ok");
+    free(path);
+    assert(close(fd) == 0);
+}
+
+static void test_apps_root_revalidation(void)
+{
+    char base[1024], parent[1024], path[1024], moved[1024], outside[1024];
+    make_path(base, sizeof(base), fixture, "revalidate-data");
+    make_path(parent, sizeof(parent), base, "arg");
+    make_path(path, sizeof(path), parent, "apps");
+    make_path(moved, sizeof(moved), base, "moved");
+    make_path(outside, sizeof(outside), fixture, "external-apps");
+    assert(mkdir(outside, 0700) == 0);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        assert(setenv("XDG_DATA_HOME", base, 1) == 0);
+        ArgStateIo *io;
+        assert(arg_state_io_open(&io) == ARG_OK);
+        unsigned baseline = count_open_fds();
+        assert(rename(path, moved) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        struct stat info;
+        assert(lstat(path, &info) == -1 && errno == ENOENT);
+
+        assert(mkdir(path, 0700) == 0);
+        for (unsigned i = 0; i < 16; ++i)
+            assert_apps_root_error(io, ARG_FAILED);
+        assert(rmdir(path) == 0);
+        assert(symlink(outside, path) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        assert(unlink(path) == 0);
+        assert(rename(moved, path) == 0);
+
+        /* The same inode through a symlink must still fail path validation. */
+        assert(rename(parent, moved) == 0);
+        assert(symlink(moved, parent) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        assert(unlink(parent) == 0 && rename(moved, parent) == 0);
+
+        assert(chmod(path, 0755) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        assert(chmod(path, 0700) == 0);
+        assert(chmod(parent, 0755) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        assert(chmod(parent, 0700) == 0);
+
+        assert(lstat(path, &info) == 0);
+        foreign_directory = &info;
+        assert_apps_root_error(io, ARG_FAILED);
+        foreign_directory = NULL;
+
+        assert_apps_root(io, base, "arg/apps");
+        assert(rmdir(path) == 0);
+        assert_apps_root_error(io, ARG_FAILED);
+        assert(lstat(path, &info) == -1 && errno == ENOENT);
+        assert_private_dir(fixture, "external-apps");
+        assert(count_open_fds() == baseline);
+        arg_state_io_close(io);
+        _exit(0);
+    }
+    wait_success(pid);
+}
+
+static void test_apps_root_resource_failures(void)
+{
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    char path[1024];
+    make_path(path, sizeof(path), data, "arg/apps");
+    unsigned baseline = count_open_fds();
+    fail_strdup_path = path;
+    assert_apps_root_error(io, ARG_FAILED);
+    fail_strdup_path = NULL;
+    assert(count_open_fds() == baseline);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        fail_syscall_with_errno(SYS_fcntl, EMFILE);
+        for (unsigned i = 0; i < 16; ++i)
+            assert_apps_root_error(io, ARG_FAILED);
+        assert(count_open_fds() == baseline);
+        _exit(0);
+    }
+    wait_success(pid);
+    assert_apps_root(io, data, "arg/apps");
+    arg_state_io_close(io);
 }
 
 static void assert_only_fixture_temp(void)
@@ -840,6 +1035,9 @@ int main(int argc, char **argv)
     make_path(data, sizeof(data), fixture, "data");
     make_runtime_fixture(fixture);
     test_paths();
+    test_apps_root_outputs();
+    test_apps_root_revalidation();
+    test_apps_root_resource_failures();
 
     ArgStateIo *io;
     assert(arg_state_io_open(&io) == ARG_OK);

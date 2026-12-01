@@ -24,6 +24,19 @@ ArgResult arg_state_io_open(ArgStateIo **out);
 /* Close after all operations on io finish. Outstanding file FDs are independent. */
 void arg_state_io_close(ArgStateIo *io);
 
+/* Query the installation root selected at initialization, regardless of later
+ * HOME or XDG changes. Requires a live io and both output pointers. On ARG_OK,
+ * *out_path is an owned absolute path (free) and *out_dir_fd is an owned
+ * close-on-exec directory FD (close). Both resources outlive io independently.
+ * The path and FD identify the same directory when checked. Later filesystem
+ * changes can invalidate the path while the FD still refers to the directory.
+ * Returns ARG_INVALID for NULL arguments and ARG_FAILED for validation or
+ * resource failures. On failure, supplied outputs are set to NULL and -1.
+ * Calls may share a live io with separate outputs. Close io after they finish.
+ */
+ArgResult arg_state_apps_root(const ArgStateIo *io, char **out_path,
+                              int *out_dir_fd);
+
 /* name is a single filename in directory. The lock and temp names are reserved.
  * Opens a user-owned regular file. ARG_UNAVAILABLE indicates a missing file.
  * On success the caller owns a close-on-exec read FD.
