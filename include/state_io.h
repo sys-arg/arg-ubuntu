@@ -16,6 +16,7 @@ typedef enum {
 /* Opens or creates the state, state/instances and data/arg/apps directories.
  * Unset, empty or relative XDG bases use the defaults under absolute HOME.
  * Managed directories must be private and owned by the effective user.
+ * Newly created directories are published with mode 0700.
  * The caller owns *out on success. Environment changes require synchronization.
  */
 ArgResult arg_state_io_open(ArgStateIo **out);
@@ -30,7 +31,7 @@ void arg_state_io_close(ArgStateIo *io);
 ArgResult arg_state_open_read(const ArgStateIo *io, ArgStateDirectory directory,
                               const char *name, int *out_fd);
 
-/* Replaces name atomically after writing and syncing the temporary file.
+/* Replaces name atomically after setting mode 0600, writing and syncing.
  * A reader holding the previous FD can still read the previous contents.
  * The caller supplies serialized bytes and owns serialization and recovery.
  * The directory entry has no power-loss durability guarantee.
@@ -46,6 +47,7 @@ ArgResult arg_state_write(const ArgStateIo *io, ArgStateDirectory directory,
  * Keep the close-on-exec FD open for the Controller lifetime. Close it to release
  * the lock, including in any fork-only child that doesn't need the descriptor.
  * The lock file remains in place so contenders always use the same inode.
+ * A safe existing lock lacking owner read/write is repaired on that inode.
  */
 ArgResult arg_state_lock(const ArgStateIo *io, int *out_fd);
 

@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define LOCK_NAME "controller.lock"
@@ -23,11 +24,83 @@ struct ArgStateIo {
 
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
+static int temp_name(char name[TEMP_NAME_SIZE])
+{
+    uint64_t key;
+    ssize_t count;
+    do {
+        count = getrandom(&key, sizeof(key), 0);
+    } while (count < 0 && errno == EINTR);
+    if (count != sizeof(key)) {
+        if (count >= 0)
+            errno = EIO;
+        return -1;
+    }
+    snprintf(name, TEMP_NAME_SIZE, TEMP_PREFIX "%016" PRIx64, key);
+    return 0;
+}
+
+/* An O_PATH descriptor pins an inode even when umask removed all access. */
+static int chmod_path_fd(int fd, mode_t mode)
+{
+#ifdef SYS_fchmodat2
+    return (int)syscall(SYS_fchmodat2, fd, "", mode, AT_EMPTY_PATH);
+#else
+    (void)fd;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int create_directory(int parent, const char *name)
+{
+    char temp[TEMP_NAME_SIZE];
+    bool created = false;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        if (temp_name(temp) < 0)
+            return -1;
+        if (mkdirat(parent, temp, 0700) == 0) {
+            created = true;
+            break;
+        }
+        if (errno != EEXIST)
+            return -1;
+    }
+    if (!created) {
+        errno = EAGAIN;
+        return -1;
+    }
+
+    /* Publish only after the directory is usable by every contender. */
+    int fd = openat(parent, temp, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    int result = -1;
+    if (fd >= 0) {
+        struct stat info;
+        if (fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
+            info.st_uid == geteuid() && chmod_path_fd(fd, 0700) == 0 &&
+            fstat(fd, &info) == 0 && (info.st_mode & 07777) == 0700) {
+            result = renameat2(parent, temp, parent, name, RENAME_NOREPLACE);
+        } else {
+            errno = EPERM;
+        }
+    }
+    int error = errno;
+    if (fd >= 0)
+        close(fd);
+    if (result < 0) {
+        unlinkat(parent, temp, AT_REMOVEDIR);
+        /* A filesystem can reject RENAME_NOREPLACE with EINVAL. */
+        errno = error == EINVAL ? ENOTSUP : error;
+    }
+    return result;
+}
+
 static int open_directory(int parent, const char *name, bool private)
 {
     int fd = openat(parent, name, DIRECTORY_FLAGS);
     if (fd < 0 && errno == ENOENT) {
-        if (mkdirat(parent, name, 0700) < 0 && errno != EEXIST)
+        if (create_directory(parent, name) < 0 && errno != EEXIST)
             return -1;
         fd = openat(parent, name, DIRECTORY_FLAGS);
     }
@@ -175,28 +248,23 @@ static bool safe_file(const struct stat *info, bool allow_unlinked,
            (info->st_mode & forbidden_permissions) == 0;
 }
 
-static int open_file(int parent, const char *name, int flags)
+static int open_state_file(int parent, const char *name)
 {
     struct stat info;
-    bool may_create = (flags & O_CREAT) != 0;
-    mode_t forbidden_permissions = may_create ? 0077 : 0022;
     /* Reject known special files before open can invoke their handlers. */
-    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!safe_file(&info, false, forbidden_permissions)) {
-            errno = EPERM;
-            return -1;
-        }
-    } else if (!may_create || errno != ENOENT) {
+    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) < 0)
+        return -1;
+    if (!safe_file(&info, false, 0022)) {
+        errno = EPERM;
         return -1;
     }
 
-    int fd = openat(parent, name, flags | O_NOFOLLOW | O_CLOEXEC |
-                                  O_NONBLOCK | O_NOCTTY, 0600);
+    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
+                                  O_NONBLOCK | O_NOCTTY);
     if (fd < 0)
         return -1;
     /* A concurrent atomic replacement can unlink the reader's old inode. */
-    if (fstat(fd, &info) == 0 && safe_file(&info, !may_create,
-                                          forbidden_permissions))
+    if (fstat(fd, &info) == 0 && safe_file(&info, true, 0022))
         return fd;
     close(fd);
     errno = EPERM;
@@ -213,29 +281,37 @@ ArgResult arg_state_open_read(const ArgStateIo *io, ArgStateDirectory directory,
         !valid_name(name))
         return ARG_INVALID;
 
-    int fd = open_file(io->roots[directory], name, O_RDONLY);
+    int fd = open_state_file(io->roots[directory], name);
     if (fd < 0)
         return errno == ENOENT ? ARG_UNAVAILABLE : ARG_FAILED;
     *out_fd = fd;
     return ARG_OK;
 }
 
-static int create_temp(int parent, char name[TEMP_NAME_SIZE])
+static int create_temp(int parent, char name[TEMP_NAME_SIZE], int access_mode)
 {
     for (unsigned attempt = 0; attempt < 32; ++attempt) {
-        uint64_t key;
-        ssize_t count;
-        do {
-            count = getrandom(&key, sizeof(key), 0);
-        } while (count < 0 && errno == EINTR);
-        if (count != sizeof(key))
+        if (temp_name(name) < 0)
             return -1;
-        snprintf(name, TEMP_NAME_SIZE, TEMP_PREFIX "%016" PRIx64, key);
-        int fd = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
-                                    O_CLOEXEC, 0600);
-        if (fd >= 0 || errno != EEXIST)
+        int fd = openat(parent, name, access_mode | O_CREAT | O_EXCL |
+                                    O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST)
+                continue;
+            return -1;
+        }
+
+        struct stat info;
+        if (fchmod(fd, 0600) == 0 && fstat(fd, &info) == 0 &&
+            safe_file(&info, false, 0077) && (info.st_mode & 07777) == 0600)
             return fd;
+        close(fd);
+        unlinkat(parent, name, 0);
+        /* Only a failed exclusive create can signal a name collision. */
+        errno = EPERM;
+        return -1;
     }
+    errno = EAGAIN;
     return -1;
 }
 
@@ -271,7 +347,7 @@ ArgResult arg_state_write(const ArgStateIo *io, ArgStateDirectory directory,
     }
 
     char temp[TEMP_NAME_SIZE];
-    int fd = create_temp(parent, temp);
+    int fd = create_temp(parent, temp, O_WRONLY);
     if (fd < 0)
         return ARG_FAILED;
 
@@ -324,6 +400,56 @@ static int open_lock_directory(void)
     return directory;
 }
 
+static int open_existing_lock(int directory)
+{
+    int path = openat(directory, LOCK_NAME, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (path < 0)
+        return -1;
+
+    struct stat pinned;
+    int fd = -1;
+    if (fstat(path, &pinned) == 0 && safe_file(&pinned, false, 0077)) {
+        /* A previous version could leave the owner without read/write access. */
+        if ((pinned.st_mode & 0600) == 0600 || chmod_path_fd(path, 0600) == 0) {
+            fd = openat(directory, LOCK_NAME, O_RDWR | O_NOFOLLOW | O_CLOEXEC |
+                                             O_NONBLOCK | O_NOCTTY);
+            if (fd >= 0) {
+                struct stat opened;
+                if (fstat(fd, &opened) == 0 && safe_file(&opened, false, 0077) &&
+                    (opened.st_mode & 0600) == 0600 &&
+                    opened.st_dev == pinned.st_dev && opened.st_ino == pinned.st_ino) {
+                    close(path);
+                    return fd;
+                }
+                close(fd);
+            }
+        }
+    }
+    close(path);
+    errno = EPERM;
+    return -1;
+}
+
+static int open_controller_lock(int directory)
+{
+    int fd = open_existing_lock(directory);
+    if (fd >= 0 || errno != ENOENT)
+        return fd;
+
+    char temp[TEMP_NAME_SIZE];
+    fd = create_temp(directory, temp, O_RDWR);
+    if (fd < 0)
+        return -1;
+    /* One initialized inode wins publication. All other callers open it. */
+    if (renameat2(directory, temp, directory, LOCK_NAME, RENAME_NOREPLACE) == 0)
+        return fd;
+
+    int error = errno;
+    close(fd);
+    unlinkat(directory, temp, 0);
+    return error == EEXIST ? open_existing_lock(directory) : -1;
+}
+
 ArgResult arg_state_lock(const ArgStateIo *io, int *out_fd)
 {
     if (out_fd == NULL)
@@ -335,7 +461,7 @@ ArgResult arg_state_lock(const ArgStateIo *io, int *out_fd)
     int directory = open_lock_directory();
     if (directory < 0)
         return ARG_FAILED;
-    int fd = open_file(directory, LOCK_NAME, O_RDWR | O_CREAT);
+    int fd = open_controller_lock(directory);
     close(directory);
     if (fd < 0)
         return ARG_FAILED;

@@ -81,9 +81,9 @@ static void make_path(char *out, size_t size, const char *base, const char *name
     assert(length >= 0 && (size_t)length < size);
 }
 
-static void make_runtime_fixture(void)
+static void make_runtime_fixture(const char *base)
 {
-    make_path(run_path, sizeof(run_path), fixture, "run");
+    make_path(run_path, sizeof(run_path), base, "run");
     make_path(users_path, sizeof(users_path), run_path, "user");
     char uid[32];
     snprintf(uid, sizeof(uid), "%ju", (uintmax_t)geteuid());
@@ -293,13 +293,13 @@ static void test_special_files(const ArgStateIo *io)
     assert(unlink(lock) == 0);
 }
 
-static void fail_syscall(unsigned syscall_number)
+static void fail_syscall_with_errno(unsigned syscall_number, unsigned error)
 {
     /* Inject the error only in the child running the failure test. */
     struct sock_filter instructions[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, syscall_number, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | error),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog program = {
@@ -308,6 +308,11 @@ static void fail_syscall(unsigned syscall_number)
     };
     assert(prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0);
     assert(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0);
+}
+
+static void fail_syscall(unsigned syscall_number)
+{
+    fail_syscall_with_errno(syscall_number, EACCES);
 }
 
 static void assert_only_fixture_temp(void)
@@ -364,10 +369,14 @@ static void test_write(const ArgStateIo *io)
     assert_state(io, ARG_STATE_ROOT, "settings", "original");
     assert_only_fixture_temp();
 
-    const unsigned failures[] = {SYS_fsync, SYS_renameat};
+    make_path(path, sizeof(path), state, "arg/settings");
+    struct stat before;
+    assert(lstat(path, &before) == 0);
+    const unsigned failures[] = {SYS_fchmod, SYS_fsync, SYS_renameat};
     for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
         pid = fork();
         if (pid == 0) {
+            umask(0400);
             fail_syscall(failures[i]);
             unsigned baseline = count_open_fds();
             for (unsigned attempt = 0; attempt < 16; ++attempt) {
@@ -378,9 +387,274 @@ static void test_write(const ArgStateIo *io)
             _exit(0);
         }
         wait_success(pid);
+        struct stat after;
+        assert(lstat(path, &after) == 0);
+        assert(before.st_dev == after.st_dev && before.st_ino == after.st_ino);
         assert_state(io, ARG_STATE_ROOT, "settings", "original");
         assert_only_fixture_temp();
     }
+}
+
+static struct stat assert_private_file(const char *path)
+{
+    struct stat info;
+    assert(lstat(path, &info) == 0);
+    assert(S_ISREG(info.st_mode) && info.st_uid == geteuid());
+    assert(info.st_nlink == 1 && (info.st_mode & 07777) == 0600);
+    return info;
+}
+
+static void test_restricted_state(const ArgStateIo *io, mode_t mask)
+{
+    umask(mask);
+    const char *name = "restricted-state";
+    char path[1024];
+    make_path(path, sizeof(path), state, "arg/restricted-state");
+    assert(arg_state_write(io, ARG_STATE_ROOT, name, "first", 5) == ARG_OK);
+    assert_state(io, ARG_STATE_ROOT, name, "first");
+    struct stat before = assert_private_file(path);
+    assert(arg_state_write(io, ARG_STATE_ROOT, name, "second", 6) == ARG_OK);
+    assert_state(io, ARG_STATE_ROOT, name, "second");
+    struct stat after = assert_private_file(path);
+    assert(before.st_ino != after.st_ino);
+    assert(unlink(path) == 0);
+}
+
+static void make_umask_fixture(char *base, size_t size, const char *kind,
+                               mode_t mask)
+{
+    char name[64];
+    int length = snprintf(name, sizeof(name), "%s-%04o", kind, (unsigned)mask);
+    assert(length > 0 && (size_t)length < sizeof(name));
+    make_path(base, size, fixture, name);
+    assert(mkdir(base, 0700) == 0);
+    make_runtime_fixture(base);
+}
+
+static void test_restricted_directories(mode_t mask)
+{
+    char base[512];
+    make_umask_fixture(base, sizeof(base), "directories", mask);
+    assert(setenv("HOME", base, 1) == 0);
+    assert(unsetenv("XDG_STATE_HOME") == 0 && unsetenv("XDG_DATA_HOME") == 0);
+    umask(mask);
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    assert_private_dir(base, ".local/state/arg");
+    assert_private_dir(base, ".local/state/arg/instances");
+    assert_private_dir(base, ".local/share/arg");
+    assert_private_dir(base, ".local/share/arg/apps");
+    assert(arg_state_write(io, ARG_STATE_INSTANCES, "file", "instance", 8)
+           == ARG_OK);
+    assert_state(io, ARG_STATE_INSTANCES, "file", "instance");
+    assert(arg_state_write(io, ARG_STATE_APPS, "file", "app", 3) == ARG_OK);
+    assert_state(io, ARG_STATE_APPS, "file", "app");
+    int fd;
+    assert(arg_state_lock(io, &fd) == ARG_OK);
+    assert_private_dir(runtime_path, "arg");
+    assert(close(fd) == 0);
+    arg_state_io_close(io);
+}
+
+static void test_restricted_lock(const ArgStateIo *io, mode_t mask)
+{
+    char base[512], path[1024];
+    make_umask_fixture(base, sizeof(base), "lock", mask);
+    make_path(path, sizeof(path), runtime_path, "arg");
+    assert(mkdir(path, 0700) == 0);
+    make_path(path, sizeof(path), runtime_path, "arg/controller.lock");
+    umask(mask);
+    int fd;
+    assert(arg_state_lock(io, &fd) == ARG_OK);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int contender;
+        assert(close(fd) == 0);
+        assert(arg_state_lock(io, &contender) == ARG_BUSY && contender == -1);
+        _exit(0);
+    }
+    wait_success(pid);
+    struct stat initial = assert_private_file(path);
+    assert(close(fd) == 0);
+    assert(arg_state_lock(io, &fd) == ARG_OK && close(fd) == 0);
+    umask(022);
+    assert(arg_state_lock(io, &fd) == ARG_OK && close(fd) == 0);
+    struct stat final = assert_private_file(path);
+    assert(initial.st_dev == final.st_dev && initial.st_ino == final.st_ino);
+}
+
+static void test_concurrent_first_lock(const ArgStateIo *io)
+{
+    char base[512];
+    make_umask_fixture(base, sizeof(base), "concurrent", 0777);
+    umask(0777);
+    enum { CONTENDERS = 8 };
+    int start[2], results[2], release[2];
+    assert(pipe(start) == 0 && pipe(results) == 0 && pipe(release) == 0);
+    pid_t children[CONTENDERS];
+    for (size_t i = 0; i < CONTENDERS; ++i) {
+        children[i] = fork();
+        assert(children[i] >= 0);
+        if (children[i] == 0) {
+            assert(close(start[1]) == 0 && close(results[0]) == 0);
+            assert(close(release[1]) == 0);
+            char byte;
+            assert(read(start[0], &byte, 1) == 0);
+            int fd;
+            ArgResult result = arg_state_lock(io, &fd);
+            byte = result == ARG_OK ? 'L' : result == ARG_BUSY ? 'B' : 'E';
+            assert(write(results[1], &byte, 1) == 1);
+            if (result == ARG_OK)
+                assert(read(release[0], &byte, 1) == 0 && close(fd) == 0);
+            _exit(0);
+        }
+    }
+    assert(close(results[1]) == 0 && close(start[0]) == 0 && close(release[0]) == 0);
+    assert(close(start[1]) == 0);
+    unsigned locked = 0, busy = 0;
+    for (size_t i = 0; i < CONTENDERS; ++i) {
+        char result;
+        assert(read(results[0], &result, 1) == 1);
+        locked += result == 'L';
+        busy += result == 'B';
+    }
+    assert(close(release[1]) == 0 && close(results[0]) == 0);
+    for (size_t i = 0; i < CONTENDERS; ++i)
+        wait_success(children[i]);
+    assert(locked == 1 && busy == CONTENDERS - 1);
+    int fd;
+    assert(arg_state_lock(io, &fd) == ARG_OK && close(fd) == 0);
+
+    char arg[1024];
+    make_path(arg, sizeof(arg), runtime_path, "arg");
+    const char *directories[] = {runtime_path, arg};
+    const char *expected[] = {"arg", "controller.lock"};
+    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
+        DIR *dir = opendir(directories[i]);
+        assert(dir != NULL);
+        unsigned entries = 0;
+        errno = 0;
+        for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+                continue;
+            assert(strcmp(entry->d_name, expected[i]) == 0);
+            ++entries;
+        }
+        assert(errno == 0 && closedir(dir) == 0 && entries == 1);
+    }
+}
+
+static void test_legacy_lock(const ArgStateIo *io)
+{
+    char base[512], arg[1024], path[1024];
+    make_umask_fixture(base, sizeof(base), "legacy", 0400);
+    make_path(arg, sizeof(arg), runtime_path, "arg");
+    assert(mkdir(arg, 0700) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        umask(0400);
+        fail_syscall(SYS_fchmod);
+        int fd;
+        unsigned baseline = count_open_fds();
+        assert(arg_state_lock(io, &fd) == ARG_FAILED && fd == -1);
+        assert(count_open_fds() == baseline);
+        _exit(0);
+    }
+    wait_success(pid);
+    /* No lock or unpublished temporary file should have been left behind. */
+    assert(rmdir(arg) == 0 && mkdir(arg, 0700) == 0);
+    const unsigned publication_errors[] = {ENOSYS, EINVAL};
+    for (size_t i = 0; i < sizeof(publication_errors) / sizeof(publication_errors[0]); ++i) {
+        pid = fork();
+        if (pid == 0) {
+            fail_syscall_with_errno(SYS_renameat2, publication_errors[i]);
+            int fd;
+            unsigned baseline = count_open_fds();
+            assert(arg_state_lock(io, &fd) == ARG_FAILED && fd == -1);
+            assert(count_open_fds() == baseline);
+            _exit(0);
+        }
+        wait_success(pid);
+        assert(rmdir(arg) == 0 && mkdir(arg, 0700) == 0);
+    }
+    make_path(path, sizeof(path), arg, "controller.lock");
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0200);
+    assert(fd >= 0 && close(fd) == 0);
+    struct stat original, failed;
+    assert(lstat(path, &original) == 0);
+    pid = fork();
+    if (pid == 0) {
+#ifdef SYS_fchmodat2
+        fail_syscall_with_errno(SYS_fchmodat2, ENOSYS);
+#endif
+        unsigned baseline = count_open_fds();
+        assert(arg_state_lock(io, &fd) == ARG_FAILED && fd == -1);
+        assert(count_open_fds() == baseline);
+        _exit(0);
+    }
+    wait_success(pid);
+    assert(lstat(path, &failed) == 0);
+    assert(original.st_ino == failed.st_ino && original.st_mode == failed.st_mode);
+    assert(arg_state_lock(io, &fd) == ARG_OK && close(fd) == 0);
+    struct stat repaired = assert_private_file(path);
+    assert(original.st_dev == repaired.st_dev && original.st_ino == repaired.st_ino);
+}
+
+static void test_directory_initialization_failure(void)
+{
+    char parent[512], new_state[1024];
+    make_path(parent, sizeof(parent), fixture, "directory-init-failure");
+    assert(mkdir(parent, 0700) == 0);
+    make_path(new_state, sizeof(new_state), parent, "state");
+    const unsigned calls[] = {
+        SYS_renameat2,
+#ifdef SYS_fchmodat2
+        SYS_fchmodat2,
+#endif
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            assert(setenv("XDG_STATE_HOME", new_state, 1) == 0);
+            umask(0777);
+            fail_syscall_with_errno(calls[i], calls[i] == SYS_renameat2 ? EINVAL : ENOSYS);
+            ArgStateIo *io;
+            unsigned baseline = count_open_fds();
+            assert(arg_state_io_open(&io) == ARG_FAILED && io == NULL);
+            assert(count_open_fds() == baseline);
+            _exit(0);
+        }
+        wait_success(pid);
+        assert(rmdir(parent) == 0);
+        if (i + 1 < sizeof(calls) / sizeof(calls[0]))
+            assert(mkdir(parent, 0700) == 0);
+    }
+}
+
+static void test_restrictive_umask(const ArgStateIo *io)
+{
+    const mode_t masks[] = {0400, 0077, 0777};
+    for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            test_restricted_state(io, masks[i]);
+            umask(022);
+            test_restricted_lock(io, masks[i]);
+            umask(022);
+            test_restricted_directories(masks[i]);
+            _exit(0);
+        }
+        wait_success(pid);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        test_concurrent_first_lock(io);
+        umask(022);
+        test_legacy_lock(io);
+        _exit(0);
+    }
+    wait_success(pid);
+    test_directory_initialization_failure();
 }
 
 static void test_lock(const ArgStateIo *io)
@@ -564,7 +838,7 @@ int main(int argc, char **argv)
     assert(setenv("HOME", fixture, 1) == 0);
     make_path(state, sizeof(state), fixture, "state");
     make_path(data, sizeof(data), fixture, "data");
-    make_runtime_fixture();
+    make_runtime_fixture(fixture);
     test_paths();
 
     ArgStateIo *io;
@@ -583,6 +857,7 @@ int main(int argc, char **argv)
     test_lock_after_kill(io);
     test_lock_distinct_roots(io);
     test_unsafe_runtime(io);
+    test_restrictive_umask(io);
     arg_state_io_close(io);
     test_repeated_operations();
     puts("test_state_io: PASS");
