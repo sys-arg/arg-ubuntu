@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -156,8 +157,25 @@ static void draw_log(const ArgLayout *layout, const TuiState *state,
     }
 }
 
+static const char *exit_status(const ArgTuiSnapshot *snapshot)
+{
+    if (snapshot) {
+        switch (snapshot->exit.request.state) {
+        case ARG_REQUEST_PENDING:
+            return " / Exit pending";
+        case ARG_REQUEST_PARTIAL:
+            return " / Exit partially complete";
+        case ARG_REQUEST_FAILED:
+            return " / Exit failed";
+        default:
+            break;
+        }
+    }
+    return "";
+}
+
 static void draw_screen(const ArgLayout *layout, const TuiState *state,
-                        const ArgActivityLog *log)
+                        const ArgActivityLog *log, const ArgTuiSnapshot *snapshot)
 {
     erase();
     char status[64];
@@ -165,7 +183,8 @@ static void draw_screen(const ArgLayout *layout, const TuiState *state,
              state->in_menu_detail ? arg_menu[state->selected].name : "Main",
              mode_names[layout->mode]);
     arg_theme_row(0, layout->columns, 0);
-    draw_text(0, 0, layout->columns, status);
+    int used = draw_text(0, 0, layout->columns, status);
+    draw_text(0, used, layout->columns - used, exit_status(snapshot));
 
     int row = layout->activity.row;
     if (layout->activity.height > 1) {
@@ -231,13 +250,13 @@ static void scroll_help(TuiState *state, int height, int key)
 
 static bool handle_key(TuiState *state, const ArgLayout *layout,
                        ArgActivityLog *log, int key, ArgCommandHandler handler,
-                       void *context)
+                       void *context, bool legacy_exit)
 {
     if (key == 27) {
         state->in_menu_detail = false;
     } else if (!state->in_menu_detail) {
         if (key == KEY_ENTER || key == '\n' || key == '\r') {
-            if (state->selected == MENU_EXIT) {
+            if (legacy_exit && state->selected == MENU_EXIT) {
                 ArgCommand command = {.type = ARG_COMMAND_EXIT};
                 if (!handler || handler(context, &command) == ARG_OK) {
                     return true;
@@ -257,8 +276,61 @@ static bool handle_key(TuiState *state, const ArgLayout *layout,
     return false;
 }
 
-ArgResult arg_tui_run(ArgActivityLog *log, ArgCommandHandler handler,
-                      void (*on_idle)(void *context), void *context)
+enum { INPUT_INTERVAL_MS = 100 };
+
+static bool terminal_lost(int timeout_ms)
+{
+    struct pollfd terminal = {.fd = STDIN_FILENO};
+    return poll(&terminal, 1, timeout_ms) > 0 &&
+           (terminal.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+
+static ArgResult release_terminal(const ArgTuiController *controller,
+                                  ArgTerminalHandoffId id,
+                                  ArgTerminalHandoffId *released)
+{
+    if (!id)
+        return ARG_FAILED;
+    if (def_prog_mode() == ERR || endwin() == ERR || fflush(stdout) == EOF) {
+        controller->ack_terminal(controller->context, id, ARG_TTY_RELEASE_FAILED);
+        return ARG_FAILED;
+    }
+    *released = id;
+    return controller->ack_terminal(controller->context, id, ARG_TTY_RELEASED);
+}
+
+static ArgResult restore_terminal(const ArgTuiController *controller,
+                                  ArgTerminalHandoffId id)
+{
+    if (reset_prog_mode() == ERR) {
+        controller->ack_terminal(controller->context, id, ARG_TTY_RESTORE_FAILED);
+        reset_shell_mode();
+        return ARG_FAILED;
+    }
+    ArgResult result = controller->ack_terminal(controller->context, id,
+                                                ARG_TTY_RESTORED);
+    if (result != ARG_OK) {
+        reset_shell_mode();
+        return result;
+    }
+    struct winsize size;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row && size.ws_col &&
+        is_term_resized(size.ws_row, size.ws_col))
+        resizeterm(size.ws_row, size.ws_col);
+    clearok(stdscr, TRUE);
+    return ARG_OK;
+}
+
+static bool exit_ready(const ArgExitView *exit)
+{
+    return exit->may_close_tui && exit->request.state == ARG_REQUEST_SUCCEEDED &&
+           (exit->mode == ARG_EXIT_KEEP_PROGRAMS ||
+            (exit->mode == ARG_EXIT_STOP_ALL && exit->all_programs_stopped));
+}
+
+static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
+                         void (*on_idle)(void *context), void *context,
+                         const ArgTuiController *controller)
 {
     if (!log) {
         return ARG_INVALID;
@@ -273,41 +345,102 @@ ArgResult arg_tui_run(ArgActivityLog *log, ArgCommandHandler handler,
         return ARG_UNAVAILABLE;
     }
     ArgResult result = ARG_FAILED;
+    ArgTerminalHandoffId released = 0;
+    bool restored = false;
     if (cbreak() == OK && noecho() == OK && keypad(stdscr, TRUE) == OK) {
         curs_set(0);
-        timeout(100);
+        timeout(INPUT_INTERVAL_MS);
         arg_theme_init();
         TuiState state = {.follow_log = true};
         bool redraw = true;
         uint64_t rendered_sequence = 0;
+        uint64_t rendered_revision = 0;
         ArgLayout layout = {0};
         for (;;) {
+            const ArgTuiSnapshot *snapshot = NULL;
             if (on_idle) {
                 on_idle(context);
             }
-            if (redraw || rendered_sequence != arg_log_sequence(log)) {
+            if (controller) {
+                if (controller->pump(controller->context) != ARG_OK)
+                    break;
+                snapshot = controller->get_snapshot(controller->context);
+                if (!snapshot)
+                    break;
+                ArgTerminalHandoff handoff = snapshot->setup.terminal;
+                if (restored && handoff.phase == ARG_TTY_IDLE) {
+                    released = 0;
+                    restored = false;
+                    redraw = true;
+                }
+                if (released) {
+                    if (handoff.id != released || handoff.phase == ARG_TTY_IDLE)
+                        break;
+                    if (!restored && handoff.phase == ARG_TTY_RESTORE_REQUESTED) {
+                        if (restore_terminal(controller, released) != ARG_OK)
+                            break;
+                        restored = true;
+                    } else if (terminal_lost(INPUT_INTERVAL_MS)) {
+                        break;
+                    }
+                    continue;
+                }
+                if (handoff.phase == ARG_TTY_RELEASE_REQUESTED) {
+                    if (release_terminal(controller, handoff.id, &released) != ARG_OK)
+                        break;
+                    continue;
+                }
+                if (handoff.phase != ARG_TTY_IDLE)
+                    break;
+                if (exit_ready(&snapshot->exit)) {
+                    result = ARG_OK;
+                    break;
+                }
+            }
+            uint64_t revision = snapshot ? snapshot->revision : 0;
+            if (redraw || rendered_sequence != arg_log_sequence(log) ||
+                rendered_revision != revision) {
                 int rows, columns;
                 getmaxyx(stdscr, rows, columns);
                 layout = arg_layout_compute(rows, columns);
-                draw_screen(&layout, &state, log);
+                draw_screen(&layout, &state, log, snapshot);
                 rendered_sequence = arg_log_sequence(log);
+                rendered_revision = revision;
             }
             int key = getch();
             if (key == ERR) {
-                struct pollfd terminal = {.fd = STDIN_FILENO, .events = POLLIN};
-                if (poll(&terminal, 1, 0) > 0 &&
-                    (terminal.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                if (terminal_lost(0)) {
                     break;
                 }
             } else if (key != KEY_RESIZE &&
-                       handle_key(&state, &layout, log, key, handler, context)) {
+                       handle_key(&state, &layout, log, key, handler, context,
+                                  !controller)) {
                 result = ARG_OK;
                 break;
             }
             redraw = key != ERR;
         }
     }
-    endwin();
+    if (!released || restored) {
+        int cleanup = isendwin() ? reset_shell_mode() : endwin();
+        if (controller && cleanup == ERR)
+            result = ARG_FAILED;
+    }
     delscreen(screen);
     return result;
+}
+
+ArgResult arg_tui_run(ArgActivityLog *log, ArgCommandHandler handler,
+                      void (*on_idle)(void *context), void *context)
+{
+    return run_tui(log, handler, on_idle, context, NULL);
+}
+
+ArgResult arg_tui_run_with_controller(ArgActivityLog *log,
+                                      const ArgTuiController *controller)
+{
+    if (!controller || !controller->submit || !controller->respond_install ||
+        !controller->ack_terminal || !controller->pump || !controller->get_snapshot)
+        return ARG_INVALID;
+    return run_tui(log, NULL, NULL, NULL, controller);
 }
