@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,11 +16,13 @@
 #include <unistd.h>
 
 #define LOCK_NAME "controller.lock"
+#define APPS_SUFFIX "/arg/apps"
 #define TEMP_PREFIX ".arg-tmp-"
 #define TEMP_NAME_SIZE (sizeof(TEMP_PREFIX) + 16)
 
 struct ArgStateIo {
     int roots[ARG_STATE_APPS + 1];
+    char *apps_path;
 };
 
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -96,10 +99,10 @@ static int create_directory(int parent, const char *name)
     return result;
 }
 
-static int open_directory(int parent, const char *name, bool private)
+static int open_directory(int parent, const char *name, bool private, bool create)
 {
     int fd = openat(parent, name, DIRECTORY_FLAGS);
-    if (fd < 0 && errno == ENOENT) {
+    if (fd < 0 && errno == ENOENT && create) {
         if (create_directory(parent, name) < 0 && errno != EEXIST)
             return -1;
         fd = openat(parent, name, DIRECTORY_FLAGS);
@@ -127,9 +130,9 @@ static int open_directory(int parent, const char *name, bool private)
     return -1;
 }
 
-static int open_base(const char *path)
+static int open_base(const char *path, size_t length, bool create)
 {
-    char *copy = strdup(path);
+    char *copy = strndup(path, length);
     if (copy == NULL)
         return -1;
 
@@ -142,14 +145,15 @@ static int open_base(const char *path)
             return -1;
         }
     }
-    memcpy(copy, path, strlen(path) + 1);
+    memcpy(copy, path, length);
+    copy[length] = '\0';
 
     int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     cursor = copy;
     for (char *part; fd >= 0 && (part = strsep(&cursor, "/")) != NULL;) {
         if (*part == '\0')
             continue;
-        int next = open_directory(fd, part, false);
+        int next = open_directory(fd, part, false, create);
         close(fd);
         fd = next;
     }
@@ -157,26 +161,65 @@ static int open_base(const char *path)
     return fd;
 }
 
-static int open_xdg_arg(const char *variable, const char *fallback)
+static char *xdg_base(const char *variable, const char *fallback)
 {
     const char *base = getenv(variable);
-    char *path = NULL;
-    if (base == NULL || base[0] != '/') {
-        const char *home = getenv("HOME");
-        if (home == NULL || home[0] != '/') {
-            errno = EINVAL;
-            return -1;
-        }
-        if (asprintf(&path, "%s/%s", home, fallback) < 0)
-            return -1;
-        base = path;
+    if (base != NULL && base[0] == '/')
+        return strdup(base);
+
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] != '/') {
+        errno = EINVAL;
+        return NULL;
     }
-    int parent = open_base(base);
-    free(path);
+
+    char *path;
+    if (asprintf(&path, "%s/%s", home, fallback) < 0)
+        return NULL;
+    return path;
+}
+
+static int open_arg_directory(const char *base, size_t length, bool create)
+{
+    int parent = open_base(base, length, create);
     if (parent < 0)
         return -1;
 
-    int fd = open_directory(parent, "arg", true);
+    int fd = open_directory(parent, "arg", true, create);
+    close(parent);
+    return fd;
+}
+
+static char *resolve_apps_path(void)
+{
+    char *base = xdg_base("XDG_DATA_HOME", ".local/share");
+    if (base == NULL)
+        return NULL;
+
+    char *end = base;
+    for (const char *part = base; *part != '\0'; ++part) {
+        if (*part != '/' || end == base || end[-1] != '/')
+            *end++ = *part;
+    }
+    if (end != base && end[-1] == '/')
+        --end;
+    *end = '\0';
+
+    char *path;
+    int result = asprintf(&path, "%s" APPS_SUFFIX, base);
+    free(base);
+    return result < 0 ? NULL : path;
+}
+
+static int open_apps_directory(const char *path, bool create)
+{
+    /* Walk the XDG base and check both managed components as private. */
+    size_t base_length = strlen(path) - (sizeof(APPS_SUFFIX) - 1);
+    int parent = open_arg_directory(path, base_length, create);
+    if (parent < 0)
+        return -1;
+
+    int fd = open_directory(parent, "apps", true, create);
     close(parent);
     return fd;
 }
@@ -190,23 +233,27 @@ ArgResult arg_state_io_open(ArgStateIo **out)
     ArgStateIo *io = malloc(sizeof(*io));
     if (io == NULL)
         return ARG_FAILED;
+    io->apps_path = NULL;
     for (size_t i = 0; i < sizeof(io->roots) / sizeof(io->roots[0]); ++i)
         io->roots[i] = -1;
 
-    io->roots[ARG_STATE_ROOT] = open_xdg_arg("XDG_STATE_HOME", ".local/state");
+    char *state = xdg_base("XDG_STATE_HOME", ".local/state");
+    if (state == NULL)
+        goto fail;
+    io->roots[ARG_STATE_ROOT] = open_arg_directory(state, strlen(state), true);
+    free(state);
     if (io->roots[ARG_STATE_ROOT] < 0)
         goto fail;
 
     io->roots[ARG_STATE_INSTANCES] = open_directory(io->roots[ARG_STATE_ROOT],
-                                                    "instances", true);
+                                                    "instances", true, true);
     if (io->roots[ARG_STATE_INSTANCES] < 0)
         goto fail;
 
-    int data = open_xdg_arg("XDG_DATA_HOME", ".local/share");
-    if (data < 0)
+    io->apps_path = resolve_apps_path();
+    if (io->apps_path == NULL)
         goto fail;
-    io->roots[ARG_STATE_APPS] = open_directory(data, "apps", true);
-    close(data);
+    io->roots[ARG_STATE_APPS] = open_apps_directory(io->apps_path, true);
     if (io->roots[ARG_STATE_APPS] < 0)
         goto fail;
 
@@ -229,7 +276,64 @@ void arg_state_io_close(ArgStateIo *io)
         if (io->roots[i] >= 0)
             close(io->roots[i]);
     }
+    free(io->apps_path);
     free(io);
+}
+
+static bool whole_path_matches(const char *path, const struct stat *pinned)
+{
+    /* Resolve the complete exported name as well as walking its components. */
+    const struct open_how how = {
+        .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0)
+        return false;
+
+    struct stat named;
+    bool matches = fstat(fd, &named) == 0 && named.st_dev == pinned->st_dev &&
+                   named.st_ino == pinned->st_ino;
+    close(fd);
+    return matches;
+}
+
+ArgResult arg_state_apps_root(const ArgStateIo *io, char **out_path,
+                              int *out_dir_fd)
+{
+    if (out_path != NULL)
+        *out_path = NULL;
+    if (out_dir_fd != NULL)
+        *out_dir_fd = -1;
+    if (io == NULL || out_path == NULL || out_dir_fd == NULL)
+        return ARG_INVALID;
+
+    int original = io->roots[ARG_STATE_APPS];
+    int reopened = open_apps_directory(io->apps_path, false);
+    if (reopened < 0)
+        return ARG_FAILED;
+
+    struct stat pinned, current;
+    bool matches = fstat(original, &pinned) == 0 &&
+                   fstat(reopened, &current) == 0 &&
+                   pinned.st_dev == current.st_dev &&
+                   pinned.st_ino == current.st_ino;
+    close(reopened);
+    if (!matches || !whole_path_matches(io->apps_path, &pinned))
+        return ARG_FAILED;
+
+    int fd = fcntl(original, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return ARG_FAILED;
+    char *path = strdup(io->apps_path);
+    if (path == NULL) {
+        close(fd);
+        return ARG_FAILED;
+    }
+
+    *out_path = path;
+    *out_dir_fd = fd;
+    return ARG_OK;
 }
 
 static bool valid_name(const char *name)
@@ -395,7 +499,7 @@ static int open_lock_directory(void)
     if (runtime < 0)
         return -1;
 
-    int directory = open_directory(runtime, "arg", true);
+    int directory = open_directory(runtime, "arg", true, true);
     close(runtime);
     return directory;
 }
