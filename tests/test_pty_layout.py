@@ -12,6 +12,8 @@ import termios
 import time
 import unittest
 
+from pty_tui_build import TUI_OBJECTS
+
 
 class LayoutPtyTest(unittest.TestCase):
     def setUp(self):
@@ -25,7 +27,7 @@ class LayoutPtyTest(unittest.TestCase):
             shlex.split(os.environ.get("CC", "gcc"))
             + ["-std=c11", "-Wall", "-Wextra", "-Iinclude", "-o", driver,
                "tests/pty_layout_driver.c"]
-            + [f"build/{module}.o" for module in ("tui", "layout", "logger", "menu", "theme")]
+            + TUI_OBJECTS
             + shlex.split(libraries),
             check=True,
         )

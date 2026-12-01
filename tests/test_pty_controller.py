@@ -11,6 +11,8 @@ import termios
 import time
 import unittest
 
+from pty_tui_build import TUI_OBJECTS
+
 
 class ControllerPtyTest(unittest.TestCase):
     @classmethod
@@ -24,7 +26,7 @@ class ControllerPtyTest(unittest.TestCase):
             + ["-std=c11", "-Wall", "-Wextra", "-Iinclude", "-o", cls.driver,
                "tests/pty_controller_driver.c",
                "-Wl,--wrap=reset_prog_mode,--wrap=wgetch,--wrap=wrefresh"]
-            + [f"build/{module}.o" for module in ("tui", "layout", "logger", "menu", "theme")]
+            + TUI_OBJECTS
             + shlex.split(libraries),
             check=True,
         )
@@ -82,7 +84,7 @@ class ControllerPtyTest(unittest.TestCase):
     def test_revision_resize_and_exit_completion(self):
         self.start("normal")
         os.write(self.master, b"\x1bOF\r")
-        self.read_until(b"Feature unavailable")
+        self.read_until(b"Stop All and Exit")
         os.write(self.master, b"\x1b")
         self.read_until(b"Activity Log")
         os.write(self.commands, b"p")

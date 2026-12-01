@@ -1,0 +1,206 @@
+#include <string.h>
+
+#include "screens_internal.h"
+
+static ArgGroupId run_group(const Screens *ui)
+{
+    return ui->page == SCREEN_APP ? ARG_GROUP_APP : ARG_GROUP_AGENT;
+}
+
+static const ArgProgramView *program_at(const ArgTuiSnapshot *snapshot, ArgGroupId group,
+                                       size_t index)
+{
+    for (size_t i = 0; i < snapshot->program_count; ++i) {
+        if (snapshot->programs[i].group == group && index-- == 0)
+            return &snapshot->programs[i];
+    }
+    return NULL;
+}
+
+static bool ready(const ArgProgramView *program)
+{
+    return program->presence == ARG_PROGRAM_PRESENT &&
+           program->executable == ARG_CHECK_PASSED && program->runtime == ARG_CHECK_PASSED;
+}
+
+static const char *program_status(const ArgProgramView *program)
+{
+    if (ready(program))
+        return "Installed / Ready";
+    if (program->presence == ARG_PROGRAM_ABSENT)
+        return "Not installed";
+    if (program->presence == ARG_PROGRAM_PRESENT)
+        return "Installed / Not ready";
+    return "Installation unknown / Not ready";
+}
+
+static const char *program_issue(ArgProgramIssue issue)
+{
+    static const char *const issues[] = {
+        [ARG_PROGRAM_ISSUE_NOT_FOUND] = "Program not found",
+        [ARG_PROGRAM_ISSUE_NO_EXEC_PERMISSION] = "Executable permission missing",
+        [ARG_PROGRAM_ISSUE_UNSUPPORTED_LAUNCHER] = "Unsupported launcher",
+        [ARG_PROGRAM_ISSUE_MISSING_DEPENDENCY] = "Missing runtime dependency",
+        [ARG_PROGRAM_ISSUE_GUI_UNAVAILABLE] = "GUI unavailable",
+        [ARG_PROGRAM_ISSUE_DISCOVERY_FAILED] = "Program discovery failed",
+    };
+    return issues[issue];
+}
+
+void screens_run_focus(Screens *ui, const ArgTuiSnapshot *snapshot)
+{
+    ArgGroupId group = run_group(ui);
+    const ArgProgramView *program = program_at(snapshot, group, ui->nav[ui->page].choice);
+    ui->run_at_back[group] = !program;
+    if (program)
+        ui->run_focus[group] = program->id;
+}
+
+bool screens_run_sync(Screens *ui, const ArgTuiSnapshot *snapshot)
+{
+    if (ui->page == SCREEN_RUN && ui->nav[SCREEN_RUN].choice == 3 &&
+        !screens_setup_visible(&snapshot->setup)) {
+        ui->nav[SCREEN_RUN].choice = 2;
+        return true;
+    }
+    if (ui->page != SCREEN_AGENT && ui->page != SCREEN_APP)
+        return false;
+
+    ArgGroupId group = run_group(ui);
+    ScreenNav *nav = &ui->nav[ui->page];
+    ArgProgramId id = ui->run_focus[group];
+    size_t index = 0;
+    for (size_t i = 0; i < snapshot->program_count; ++i) {
+        const ArgProgramView *program = &snapshot->programs[i];
+        if (program->group != group)
+            continue;
+        if (!ui->run_at_back[group] && id && strcmp(id, program->id) == 0) {
+            nav->choice = index;
+            return false;
+        }
+        ++index;
+    }
+    if (ui->run_at_back[group]) {
+        nav->choice = index;
+        return false;
+    }
+    if (nav->choice > index || id) {
+        nav->choice = index; /* Back */
+        ui->run_focus[group] = NULL;
+        return true;
+    }
+    screens_run_focus(ui, snapshot);
+    return false;
+}
+
+static ScreenPage install_back(const Screens *ui, const ArgTuiSnapshot *snapshot)
+{
+    const ArgProgramView *program = screen_program(snapshot, ui->run_install);
+    if (!program)
+        return SCREEN_RUN;
+    return program->group == ARG_GROUP_AGENT ? SCREEN_AGENT : SCREEN_APP;
+}
+
+void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
+{
+    if (ui->page == SCREEN_RUN) {
+        screen_choice(view, "Agent");
+        screen_choice(view, "App");
+        screen_choice(view, "Back");
+        if (screens_setup_visible(&snapshot->setup))
+            screen_choice(view, "Installation Status");
+    } else if (ui->page == SCREEN_RUN_INSTALL) {
+        screen_choice(view, "Cancel");
+        screen_choice(view, "Install and Run");
+        screen_line(view, "Install %s using the official installation method?",
+                    screen_program_label(snapshot, ui->run_install));
+        screen_text(view, "Run resumes after the Controller verifies the program is Ready.");
+    } else {
+        ArgGroupId group = run_group(ui);
+        for (size_t i = 0; i < snapshot->program_count; ++i) {
+            const ArgProgramView *program = &snapshot->programs[i];
+            if (program->group == group)
+                screen_choice(view, program->label ? program->label : program->id);
+        }
+        screen_choice(view, "Back");
+        for (size_t i = 0; i < snapshot->program_count; ++i) {
+            const ArgProgramView *program = &snapshot->programs[i];
+            if (program->group != group)
+                continue;
+            screen_line(view, "%s: %s", program->label ? program->label : program->id,
+                        program_status(program));
+            screen_text(view, program_issue(program->issue));
+            screen_text(view, program->detail);
+        }
+    }
+    screen_request(view, "Run request", &snapshot->run_request, ui->run_id);
+    screens_setup_summary(ui, &snapshot->setup, view);
+}
+
+void screens_run_action(Screens *ui, const ArgTuiSnapshot *snapshot,
+                        const ArgTuiController *ctl, bool back)
+{
+    size_t choice = ui->nav[ui->page].choice;
+    if (ui->page == SCREEN_RUN) {
+        if (back || choice == 2)
+            screen_open(ui, SCREEN_MAIN);
+        else if (choice == 3 && screens_setup_visible(&snapshot->setup))
+            screens_setup_progress(ui, SCREEN_RUN);
+        else if (choice < 2)
+            screen_open(ui, choice == 0 ? SCREEN_AGENT : SCREEN_APP);
+        return;
+    }
+    if (ui->page == SCREEN_RUN_INSTALL) {
+        ScreenPage previous = install_back(ui, snapshot);
+        if (back || choice == 0) {
+            screen_open(ui, previous);
+            return;
+        }
+        const ArgProgramView *program = screen_program(snapshot, ui->run_install);
+        if (!program || program->presence != ARG_PROGRAM_ABSENT) {
+            ui->input_result = ARG_UNAVAILABLE;
+            return;
+        }
+        if (screen_pending(&snapshot->setup.request, ui->setup_id)) {
+            ui->input_result = ARG_BUSY;
+            return;
+        }
+        ArgControllerRequest request = {
+            .kind = ARG_CTL_INSTALL_ONE,
+            .data.install = {
+                .target = {.kind = ARG_INSTALL_TARGET_PROGRAM, .data.program = program->id},
+                .run_after_ready = true,
+            },
+        };
+        if (screen_submit(ui, ctl, request, &ui->setup_id)) {
+            /* Install-and-run reserves both Setup and Run under this ID. */
+            ui->run_id = ui->setup_id;
+            screens_setup_progress(ui, previous);
+        }
+        return;
+    }
+
+    const ArgProgramView *program = program_at(snapshot, run_group(ui), choice);
+    if (back || !program) {
+        ArgGroupId group = run_group(ui);
+        if (ui->run_at_back[group]) {
+            ui->run_at_back[group] = false;
+            ui->nav[ui->page].choice = 0;
+        }
+        screen_open(ui, SCREEN_RUN);
+    } else if (program->presence == ARG_PROGRAM_ABSENT) {
+        ui->run_install = program->id;
+        ui->nav[SCREEN_RUN_INSTALL] = (ScreenNav){0};
+        screen_open(ui, SCREEN_RUN_INSTALL);
+    } else if (!ready(program)) {
+        ui->input_result = ARG_UNAVAILABLE;
+    } else if (screen_pending(&snapshot->run_request, ui->run_id)) {
+        ui->input_result = ARG_BUSY;
+    } else {
+        ArgControllerRequest request = {
+            .kind = ARG_CTL_COMMAND,
+            .data.command = {.type = ARG_COMMAND_RUN, .data.program = program->id},
+        };
+        screen_submit(ui, ctl, request, &ui->run_id);
+    }
+}
