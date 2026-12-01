@@ -42,3 +42,10 @@ tests/.build/metrics.o tests/.build/monitor.o: tests/.build/%.o: src/%.c tests/M
 	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
 
 -include tests/.build/metrics.d tests/.build/monitor.d
+
+tests/.build/test_state_io: tests/.build/state_io.o
+
+tests/.build/state_io.o: src/state_io.c tests/Makefile | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include tests/.build/state_io.d
