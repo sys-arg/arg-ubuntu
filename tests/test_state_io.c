@@ -31,6 +31,39 @@ static struct stat system_dirs[2];
 static const struct stat *foreign_directory;
 static const char *fail_strdup_path;
 
+struct AppsParentSwap {
+    struct stat original;
+    const char *path;
+    const char *moved;
+    const char *replacement;
+};
+
+static const struct AppsParentSwap *pending_apps_swap;
+
+int openat(int parent, const char *name, int flags, ...)
+{
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    const struct AppsParentSwap *swap = pending_apps_swap;
+    if (swap != NULL && strcmp(name, "arg") == 0) {
+        struct stat info;
+        if (fstatat(parent, "", &info, AT_EMPTY_PATH) == 0 &&
+            info.st_dev == swap->original.st_dev &&
+            info.st_ino == swap->original.st_ino) {
+            /* The lookup holds the original XDG base FD at this point. */
+            pending_apps_swap = NULL;
+            assert(rename(swap->path, swap->moved) == 0);
+            assert(rename(swap->replacement, swap->path) == 0);
+        }
+    }
+    return (int)syscall(SYS_openat, parent, name, flags, mode);
+}
+
 /* The test executable redirects the fixed /run path and simulates ownership. */
 int open(const char *path, int flags, ...)
 {
@@ -226,6 +259,14 @@ static void test_paths(void)
     assert(access(path, F_OK) == -1 && errno == ENOENT);
 
     assert(setenv("XDG_STATE_HOME", state, 1) == 0);
+    const char *dot_paths[] = {"unused//./data", "unused//../data"};
+    for (size_t i = 0; i < sizeof(dot_paths) / sizeof(dot_paths[0]); ++i) {
+        make_path(path, sizeof(path), fixture, dot_paths[i]);
+        assert(setenv("XDG_DATA_HOME", path, 1) == 0);
+        assert(arg_state_io_open(&io) == ARG_INVALID && io == NULL);
+    }
+    make_path(path, sizeof(path), fixture, "unused");
+    assert(access(path, F_OK) == -1 && errno == ENOENT);
     assert(setenv("XDG_DATA_HOME", data, 1) == 0);
     assert(unsetenv("HOME") == 0);
     assert(arg_state_io_open(&io) == ARG_OK);
@@ -483,6 +524,148 @@ static void test_apps_root_revalidation(void)
         _exit(0);
     }
     wait_success(pid);
+}
+
+static void test_apps_root_padded_path(size_t length)
+{
+    static const char suffix[] = "/arg/apps";
+    char padded[4201], expected[1024], base[1024];
+    make_path(base, sizeof(base), fixture, "padded-data");
+    make_path(expected, sizeof(expected), base, "arg/apps");
+    size_t extra = length - strlen(expected);
+    size_t prefix = strlen(fixture);
+    memcpy(padded, base, prefix);
+    memset(padded + prefix, '/', extra);
+    strcpy(padded + prefix + extra, base + prefix);
+    assert(strlen(padded) + sizeof(suffix) - 1 == length);
+    assert(setenv("XDG_DATA_HOME", padded, 1) == 0);
+
+    unsigned baseline = count_open_fds();
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    char *path;
+    int fd;
+    assert(arg_state_apps_root(io, &path, &fd) == ARG_OK);
+    struct stat named, opened;
+    assert(stat(path, &named) == 0 && fstat(fd, &opened) == 0);
+    assert(named.st_dev == opened.st_dev && named.st_ino == opened.st_ino);
+    assert(strcmp(path, expected) == 0);
+    free(path);
+    assert(close(fd) == 0);
+    arg_state_io_close(io);
+    assert(count_open_fds() == baseline);
+    assert(setenv("XDG_DATA_HOME", data, 1) == 0);
+}
+
+static void test_apps_root_long_path(size_t length)
+{
+    static const char suffix[] = "/arg/apps";
+    char base[4201], full[4201];
+    make_path(base, sizeof(base), fixture, "long-data");
+    assert(mkdir(base, 0700) == 0);
+    int dirs[24];
+    char components[23][241];
+    dirs[0] = open(base, O_DIRECTORY | O_RDONLY);
+    assert(dirs[0] >= 0);
+    size_t depth = 0;
+    size_t used = strlen(base);
+    size_t target = length - (sizeof(suffix) - 1);
+    while (used < target) {
+        assert(depth < sizeof(components) / sizeof(components[0]));
+        size_t remaining = target - used;
+        size_t bytes = remaining > 241 ? 240 : remaining - 1;
+        if (remaining == bytes + 2)
+            --bytes;
+        assert(bytes > 0);
+        char *component = components[depth];
+        memset(component, 'a', bytes);
+        component[bytes] = '\0';
+        assert(mkdirat(dirs[depth], component, 0700) == 0);
+        dirs[depth + 1] = openat(dirs[depth], component, O_DIRECTORY | O_RDONLY);
+        assert(dirs[depth + 1] >= 0);
+        ++depth;
+        base[used++] = '/';
+        memcpy(base + used, component, bytes + 1);
+        used += bytes;
+    }
+    assert(used == target);
+    memcpy(full, base, used);
+    memcpy(full + used, suffix, sizeof(suffix));
+    assert(strlen(full) == length);
+    assert(setenv("XDG_DATA_HOME", base, 1) == 0);
+    unsigned baseline = count_open_fds();
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    struct stat named;
+    if (length == 4095) {
+        char *path;
+        int fd;
+        check_apps_root(io, full, &path, &fd);
+        struct stat opened;
+        assert(stat(path, &named) == 0 && fstat(fd, &opened) == 0);
+        assert(named.st_dev == opened.st_dev && named.st_ino == opened.st_ino);
+        free(path);
+        assert(close(fd) == 0);
+    } else {
+        assert(stat(full, &named) == -1 && errno == ENAMETOOLONG);
+        assert_apps_root_error(io, ARG_FAILED);
+    }
+    arg_state_io_close(io);
+    assert(count_open_fds() == baseline);
+    assert(setenv("XDG_DATA_HOME", data, 1) == 0);
+
+    /* Tear down using short relative names even beyond the pathname limit. */
+    int arg = openat(dirs[depth], "arg", O_RDONLY | O_DIRECTORY);
+    assert(arg >= 0 && unlinkat(arg, "apps", AT_REMOVEDIR) == 0);
+    assert(close(arg) == 0 && unlinkat(dirs[depth], "arg", AT_REMOVEDIR) == 0);
+    while (depth > 0) {
+        assert(close(dirs[depth]) == 0);
+        --depth;
+        assert(unlinkat(dirs[depth], components[depth], AT_REMOVEDIR) == 0);
+    }
+    assert(close(dirs[0]) == 0);
+    make_path(base, sizeof(base), fixture, "long-data");
+    assert(rmdir(base) == 0);
+}
+
+static void test_apps_root_parent_swap(void)
+{
+    char base[1024], moved[1024], replacement[1024], root[1024], path[1024];
+    make_path(base, sizeof(base), fixture, "swap-data");
+    make_path(moved, sizeof(moved), fixture, "swap-moved");
+    make_path(replacement, sizeof(replacement), fixture, "swap-replacement");
+    make_path(root, sizeof(root), base, "arg/apps");
+    assert(mkdir(replacement, 0700) == 0);
+    make_path(path, sizeof(path), replacement, "arg");
+    assert(mkdir(path, 0700) == 0);
+    make_path(path, sizeof(path), replacement, "arg/apps");
+    assert(mkdir(path, 0700) == 0);
+    assert(setenv("XDG_DATA_HOME", base, 1) == 0);
+
+    ArgStateIo *io;
+    assert(arg_state_io_open(&io) == ARG_OK);
+    char *original_path;
+    int original_fd;
+    check_apps_root(io, root, &original_path, &original_fd);
+    unsigned baseline = count_open_fds();
+    struct AppsParentSwap swap = {.path = base, .moved = moved,
+                                 .replacement = replacement};
+    assert(stat(base, &swap.original) == 0);
+    pending_apps_swap = &swap;
+    char sentinel;
+    char *returned = &sentinel;
+    int fd = 42;
+    ArgResult result = arg_state_apps_root(io, &returned, &fd);
+    assert(pending_apps_swap == NULL);
+    struct stat pinned, named;
+    assert(fstat(original_fd, &pinned) == 0 && stat(root, &named) == 0);
+    assert(pinned.st_dev != named.st_dev || pinned.st_ino != named.st_ino);
+    assert(result == ARG_FAILED && returned == NULL && fd == -1);
+    assert(count_open_fds() == baseline);
+    free(original_path);
+    assert(close(original_fd) == 0);
+    arg_state_io_close(io);
+    assert(setenv("XDG_DATA_HOME", data, 1) == 0);
 }
 
 static void test_apps_root_resource_failures(void)
@@ -1037,6 +1220,12 @@ int main(int argc, char **argv)
     test_paths();
     test_apps_root_outputs();
     test_apps_root_revalidation();
+    const size_t path_lengths[] = {4095, 4096, 4200};
+    for (size_t i = 0; i < sizeof(path_lengths) / sizeof(path_lengths[0]); ++i) {
+        test_apps_root_padded_path(path_lengths[i]);
+        test_apps_root_long_path(path_lengths[i]);
+    }
+    test_apps_root_parent_swap();
     test_apps_root_resource_failures();
 
     ArgStateIo *io;

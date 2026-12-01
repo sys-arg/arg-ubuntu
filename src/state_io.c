@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,9 +196,14 @@ static char *resolve_apps_path(void)
     if (base == NULL)
         return NULL;
 
-    size_t length = strlen(base);
-    while (length > 0 && base[length - 1] == '/')
-        base[--length] = '\0';
+    char *end = base;
+    for (const char *part = base; *part != '\0'; ++part) {
+        if (*part != '/' || end == base || end[-1] != '/')
+            *end++ = *part;
+    }
+    if (end != base && end[-1] == '/')
+        --end;
+    *end = '\0';
 
     char *path;
     int result = asprintf(&path, "%s" APPS_SUFFIX, base);
@@ -274,6 +280,24 @@ void arg_state_io_close(ArgStateIo *io)
     free(io);
 }
 
+static bool whole_path_matches(const char *path, const struct stat *pinned)
+{
+    /* Resolve the complete exported name as well as walking its components. */
+    const struct open_how how = {
+        .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0)
+        return false;
+
+    struct stat named;
+    bool matches = fstat(fd, &named) == 0 && named.st_dev == pinned->st_dev &&
+                   named.st_ino == pinned->st_ino;
+    close(fd);
+    return matches;
+}
+
 ArgResult arg_state_apps_root(const ArgStateIo *io, char **out_path,
                               int *out_dir_fd)
 {
@@ -295,7 +319,7 @@ ArgResult arg_state_apps_root(const ArgStateIo *io, char **out_path,
                    pinned.st_dev == current.st_dev &&
                    pinned.st_ino == current.st_ino;
     close(reopened);
-    if (!matches)
+    if (!matches || !whole_path_matches(io->apps_path, &pinned))
         return ARG_FAILED;
 
     int fd = fcntl(original, F_DUPFD_CLOEXEC, 0);
