@@ -190,6 +190,11 @@ static bool prepare_slices(ArgResourceController *controller)
     uint64_t weights[] = { 100, controller->result.desired.agent,
                          controller->result.desired.app };
     for (size_t attempt = 0; attempt < 4; ++attempt) {
+        /* ensure_slices may CREATE a missing Unit with CPUWeight. Treat it as
+         * a mutation too: never reuse a name with an unresolved old write.
+         * The repair pass below can still finish other existing slices.
+         */
+        if (!settle_all(controller)) return false;
         ArgCgroupResult result = arg_cgroup_ensure_slices(controller->manager, 100,
                                 controller->result.desired,
                                 &controller->result.preparation_error);
@@ -413,9 +418,12 @@ ArgResult arg_resource_prepare(ArgResourceController *controller)
     for (size_t i = 0; i < 2; ++i) {
         ArgCgroupUnit current;
         read_weight(controller, slices[i], &units[i], &current, values[i]);
+        settle_weight(controller, i, values[i]);
+        /* settle_weight may replace the reading, including known=false on a
+         * changed Unit. Publish rollback verification from that final reading.
+         */
         values[i]->rollback_verified = values[i]->rollback_requested && values[i]->known &&
                                         values[i]->applied == previous[i];
-        settle_weight(controller, i, values[i]);
     }
     if (values[0]->known && values[1]->known && !controller->unsettled[0].active &&
         !controller->unsettled[1].active && !controller->unsettled[2].active) {

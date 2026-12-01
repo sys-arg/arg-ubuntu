@@ -181,6 +181,11 @@ static struct {
     bool prewrite_retry;
     bool replace_during_repair;
     bool defer_parent;
+    unsigned rollback_case; /* mutate between the two final observations */
+    unsigned rollback_observations;
+    bool rollback_started;
+    bool remove_agent_during_repair;
+    unsigned starts[3];
     unsigned writes[3];
     unsigned requests;
 } fake;
@@ -197,6 +202,12 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *manager, const char *name,
 {
     (void)manager;
     int i = fake_index(name);
+    if (i == 1 && fake.rollback_started &&
+        ++fake.rollback_observations == 3) {
+        if (fake.rollback_case == 1) fake.weights[1] = 100;
+        if (fake.rollback_case == 2) fake.weights[1] = 225;
+        if (fake.rollback_case == 3) ++fake.generation[1];
+    }
     if (!fake.exists[i]) return failure(error, ARG_CGROUP_MISSING, ENOENT, "Unit missing");
     *unit = (ArgCgroupUnit){ .owned = true, .device = 1, .inode = i + 1 };
     strcpy(unit->name, name);
@@ -233,6 +244,11 @@ ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
         return failure(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Recreated");
     if ((i == 2 && fake.deny_app) || (weight == 100 && fake.deny_rollback))
         return failure(error, ARG_CGROUP_DENIED, EACCES, "Denied");
+    if (i == 1 && weight == 100 && fake.rollback_case) {
+        fake.rollback_started = true;
+        fake.weights[1] = fake.rollback_case == 1 ? 325 : 100;
+        return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "Delayed rollback");
+    }
     if (i == 1 && ((weight == 325 && fake.defer_update) ||
                    (weight == 100 && fake.defer_rollback)))
         return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "Delayed request");
@@ -242,6 +258,10 @@ ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
         ++fake.generation[1];
         fake.errors[1] = ARG_CGROUP_OK;
         fake.weights[1] = 325;
+    }
+    if (i == 2 && fake.remove_agent_during_repair) {
+        fake.exists[1] = false;
+        fake.errors[1] = ARG_CGROUP_OK;
     }
     if (i == 1 && weight == 100) {
         if (fake.remove_during_rollback) fake.exists[2] = false;
@@ -264,6 +284,7 @@ ArgCgroupResult arg_cgroup_ensure_slices(ArgCgroupManager *manager, uint64_t par
     uint64_t wanted[] = {parent, weights.agent, weights.app};
     for (int i = 0; i < 3; ++i) {
         if (!fake.exists[i]) {
+            ++fake.starts[i];
             fake.exists[i] = true;
             ++fake.generation[i];
             fake.weights[i] = wanted[i];
@@ -304,6 +325,48 @@ static void test_save_failure(ArgStateIo *io, const char *home)
     assert(controller.result.desired_selection.mode == ARG_POLICY_BALANCED &&
            controller.result.desired.app == 100);
     assert(chmod(directory, 0700) == 0);
+}
+
+static void test_review_boundaries(unsigned which)
+{
+    ArgResourceController controller = { .root = -1 };
+    reset_fake(&controller);
+    if (which <= 3) {
+        fake.deny_app = true;
+        fake.rollback_case = which;
+        ArgResult result = arg_resource_prepare(&controller);
+        const ArgPolicySliceResult *agent = &controller.result.agent;
+        assert(fake.rollback_observations >= 3);
+        assert(agent->rollback_requested);
+        assert(agent->rollback_verified == (agent->known && agent->applied == 100));
+        if (which == 1) {
+            assert(agent->known && agent->applied == 100 && agent->rollback_verified);
+            assert(result == ARG_FAILED && !controller.unsettled[0].active);
+        } else if (which == 2) {
+            assert(agent->known && agent->applied == 225 && !agent->rollback_verified);
+            assert(result == ARG_BUSY && controller.unsettled[0].active);
+        } else {
+            assert(!agent->known && agent->read_error.system_errno == ESTALE);
+            assert(!agent->rollback_verified && result == ARG_BUSY);
+            assert(controller.unsettled[0].active);
+        }
+    } else {
+        fake.errors[1] = fake.errors[2] = ARG_CGROUP_MISSING;
+        fake.defer_update = true;
+        fake.remove_agent_during_repair = true;
+        assert(arg_resource_prepare(&controller) == ARG_BUSY);
+        assert(controller.unsettled[0].active && fake.writes[1] == 1);
+        assert(fake.writes[2] == 1 && fake.weights[2] == 175);
+        assert(fake.starts[1] == 0 && !fake.exists[1]);
+        assert(arg_resource_prepare(&controller) == ARG_BUSY);
+        assert(fake.starts[1] == 0 && fake.writes[1] == 1);
+        assert(arg_resource_apply(&controller,
+               (ArgPolicySelection){ARG_POLICY_TO_APP, 0}) == ARG_BUSY);
+        reset_fake(&controller);
+        fake.exists[1] = false;
+        assert(arg_resource_prepare(&controller) == ARG_OK && fake.starts[1] == 1);
+    }
+    printf("review boundary %u passed\n", which);
 }
 
 static void test_resource(void)
@@ -492,6 +555,16 @@ static void test_resource(void);
 
 int main(void)
 {
+#ifndef ARG_POLICY_INTEGRATION
+    const char *selected = getenv("ARG_POLICY_REVIEW_CASE");
+    if (selected) {
+        unsigned which = (unsigned)strtoul(selected, NULL, 10);
+        assert(which >= 1 && which <= 4);
+        test_review_boundaries(which);
+        return 0;
+    }
+    for (unsigned which = 1; which <= 4; ++which) test_review_boundaries(which);
+#endif
     test_resource();
     test_conversion();
     test_policy_log();

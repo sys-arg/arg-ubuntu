@@ -197,6 +197,8 @@ typedef struct {
     bool omit_stop_reply;
     bool omit_set_reply;
     bool disconnect;
+    bool repair_then_remove;
+    int fixture_root;
 } MockState;
 
 static int mock_property(sd_bus *bus, const char *path, const char *interface,
@@ -329,6 +331,17 @@ static int mock_set(sd_bus_message *message, void *userdata, sd_bus_error *error
     assert(sd_bus_message_read(message, "sb", &name, &runtime) > 0 && runtime);
     mock_properties(message, state, mock_find(state, name));
     ++state->sets;
+    if (state->repair_then_remove) {
+        if (strcmp(name, "arg-agent.slice") == 0) return 1;
+        if (strcmp(name, "arg-app.slice") == 0) {
+            int fd = openat(state->fixture_root, state->units[2].path + 1,
+                            O_RDONLY | O_DIRECTORY);
+            assert(fd >= 0);
+            write_fixture(fd, "cpu.weight", "175\n");
+            close(fd);
+            state->units[1].exists = false;
+        }
+    }
     if (state->omit_set_reply) {
         return 1;
     }
@@ -487,6 +500,29 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
     for (int i = 0; i < 3; ++i) assert(arg_resource_prepare(&policy) == ARG_OK);
     assert(state->sets == sets);
 
+    int groups[2];
+    for (int i = 0; i < 2; ++i) {
+        groups[i] = openat(manager->root_fd, state->units[i + 1].path + 1,
+                           O_RDONLY | O_DIRECTORY);
+        assert(groups[i] >= 0 && unlinkat(groups[i], "cpu.weight", 0) == 0);
+    }
+    state->repair_then_remove = true;
+    ArgResourceController repair = { .manager = manager, .root = manager->root_fd,
+                                    .result.desired = {325, 175} };
+    assert(arg_resource_prepare(&repair) == ARG_BUSY);
+    assert(repair.unsettled[0].active && !state->units[1].exists);
+    assert(state->starts == starts && state->sets == sets + 2);
+    assert(arg_resource_prepare(&repair) == ARG_BUSY && state->starts == starts);
+    assert(state->sets == sets + 2);
+    state->repair_then_remove = false;
+    state->units[1].exists = true;
+    for (int i = 0; i < 2; ++i) {
+        write_fixture(groups[i], "cpu.weight", "100\n");
+        close(groups[i]);
+    }
+    sets = state->sets;
+    puts("D-Bus unresolved-name recreation blocked; independent App repair completed");
+
     state->omit_property_reply = true;
     assert_timeout(arg_cgroup_observe(manager, scope.name, &unchanged, &error),
                    &error);
@@ -547,6 +583,7 @@ static void test_manager(void)
     MockState *state = mmap(NULL, sizeof *state, PROT_READ | PROT_WRITE,
                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     assert(state != MAP_FAILED);
+    state->fixture_root = root;
     const char *names[] = {
         "arg.slice", "arg-agent.slice", "arg-app.slice", "arg-test.scope"
     };
