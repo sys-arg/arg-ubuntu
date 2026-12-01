@@ -191,6 +191,44 @@ static void test_cadence_and_partial_metrics(void)
     arg_monitor_destroy(monitor);
 }
 
+static void test_failed_managed_scope(void)
+{
+    ArgMonitor *monitor = arg_monitor_create();
+    assert(monitor);
+    ArgScope entry = fixture_scope(1, ARG_GROUP_AGENT, "/agent.scope");
+    ArgScopeSnapshot snapshot = {&entry, 1};
+    entry.state = ARG_INSTANCE_FAILED;
+    write_stat("/agent.scope", "/cpu.stat", "usage_usec 100\n");
+    sample(monitor, snapshot, 1000000);
+    ArgGroupMetrics metrics = get(monitor, ARG_GROUP_AGENT);
+    assert(metrics.running == 1 && metrics.monitored == 1);
+    expect(metrics.memory_mib, ARG_METRIC_VALID, 1.5);
+
+    entry.state = ARG_INSTANCE_CLEANUP_FAILED;
+    entry.main_pid_confirmed = false;
+    write_stat("/agent.scope", "/cpu.stat", "usage_usec 500100\n");
+    sample(monitor, snapshot, 2000000);
+    metrics = get(monitor, ARG_GROUP_AGENT);
+    assert(metrics.running == 0 && metrics.monitored == 1);
+    expect(metrics.cpu_percent, ARG_METRIC_VALID, 50);
+    expect(metrics.memory_mib, ARG_METRIC_VALID, 1.5);
+
+    entry.state = ARG_INSTANCE_UNKNOWN;
+    entry.owned_and_populated = false;
+    entry.cgroup_path = NULL;
+    sample(monitor, snapshot, 3000000);
+    metrics = get(monitor, ARG_GROUP_AGENT);
+    assert(metrics.running == 0 && metrics.monitored == 0);
+    expect(metrics.cpu_percent, ARG_METRIC_UNAVAILABLE, 0);
+    expect(metrics.memory_mib, ARG_METRIC_UNAVAILABLE, 0);
+    expect(metrics.cpu_share, ARG_METRIC_UNAVAILABLE, 0);
+
+    entry.state = ARG_INSTANCE_STOPPING;
+    sample(monitor, snapshot, 4000000);
+    expect(get(monitor, ARG_GROUP_AGENT).cpu_percent, ARG_METRIC_VALID, 0);
+    arg_monitor_destroy(monitor);
+}
+
 int main(void)
 {
     assert(mkdtemp(root));
@@ -332,6 +370,7 @@ int main(void)
     test_cross_group_conflict("/agent.scope");
     test_cross_group_conflict("/agent.scope/child");
     test_cadence_and_partial_metrics();
+    test_failed_managed_scope();
 
     remove_scope("/agent.scope/child");
     remove_scope("/agent.scope");

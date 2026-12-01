@@ -33,7 +33,9 @@ typedef enum {
     ARG_INSTANCE_STARTING,
     ARG_INSTANCE_RUNNING,
     ARG_INSTANCE_STOPPING,
-    ARG_INSTANCE_EXITED
+    ARG_INSTANCE_EXITED,
+    ARG_INSTANCE_FAILED,
+    ARG_INSTANCE_CLEANUP_FAILED
 } ArgInstanceState;
 
 typedef enum {
@@ -44,8 +46,8 @@ typedef enum {
     ARG_INSTALL_FAILED
 } ArgInstallState;
 
-/* Worker publishes by value. Controller drains events on the main thread.
- * READY requires the installer to confirm the installation.
+/* Legacy installer payload, delivered by value in ArgInstallWorkerEvent.
+ * READY confirms the installer step. Registry verifies launch readiness.
  */
 typedef struct {
     ArgProgramId program;
