@@ -305,6 +305,107 @@ static void test_weight_contract(void)
     assert(view.weight.app.update_error.result == ARG_FAILED);
 }
 
+static const ArgTuiSnapshot *weight_fixture_snapshot(const void *context)
+{
+    return context;
+}
+
+/* The policy fixture supplies the verdict. The snapshot publishes it to
+ * the TUI independently of the observed values and their validity flags.
+ */
+static const ArgPolicyWeightView *publish_weight_fixture(ArgTuiSnapshot *snapshot,
+                                                         ArgPolicyWeightView reported)
+{
+    const ArgTuiController controller = {
+        .context = snapshot, .get_snapshot = weight_fixture_snapshot
+    };
+    snapshot->weight = reported;
+    ++snapshot->revision;
+    return &controller.get_snapshot(controller.context)->weight;
+}
+
+static void test_weight_verification_contract(void)
+{
+    ArgTuiSnapshot snapshot = {0};
+    ArgPolicyWeightView reported = {
+        .desired_known = true,
+        .desired_selection = {ARG_WEIGHT_CUSTOM, 65},
+        .desired = {325, 175},
+        .verification = ARG_WEIGHT_PENDING,
+        .agent = {.applied_known = true, .applied = 100,
+                  .update = ARG_WEIGHT_UPDATE_REQUESTED,
+                  .update_error = {ARG_BUSY, "Awaiting apply target"}},
+        .app = {.applied_known = true, .applied = 175}
+    };
+
+    const ArgPolicyWeightView *view = publish_weight_fixture(&snapshot, reported);
+    assert(view->agent.applied_known && view->app.applied_known);
+    assert(view->agent.applied != view->desired.agent);
+    assert(view->agent.update == ARG_WEIGHT_UPDATE_REQUESTED);
+    assert(view->verification == ARG_WEIGHT_PENDING);
+
+    /* The policy has observed the apply target on the original Unit. */
+    reported.agent.applied = 325;
+    reported.agent.update = ARG_WEIGHT_UPDATE_CHANGED;
+    reported.agent.update_error = (ArgStatusError){0};
+    reported.verification = ARG_WEIGHT_APPLIED;
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(view->verification == ARG_WEIGHT_APPLIED);
+    assert(view->agent.applied == view->desired.agent);
+
+    /* A delayed rollback keeps the same matching readings Pending. */
+    reported.agent.rollback = ARG_WEIGHT_ROLLBACK_PENDING;
+    reported.agent.rollback_error = (ArgStatusError){ARG_BUSY, "Awaiting rollback target"};
+    reported.verification = ARG_WEIGHT_PENDING;
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(view->agent.applied_known && view->app.applied_known);
+    assert(view->agent.applied == view->desired.agent && view->app.applied == view->desired.app);
+    assert(view->agent.rollback == ARG_WEIGHT_ROLLBACK_PENDING);
+    assert(view->verification == ARG_WEIGHT_PENDING);
+
+    /* The rollback target has been observed. Both original Units are known. */
+    reported.agent.applied = 100;
+    reported.agent.rollback = ARG_WEIGHT_ROLLBACK_VERIFIED;
+    reported.agent.rollback_error = (ArgStatusError){0};
+    reported.verification = ARG_WEIGHT_MISMATCH;
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(view->agent.applied_known && view->app.applied_known);
+    assert(view->agent.applied != view->desired.agent);
+    assert(view->verification == ARG_WEIGHT_MISMATCH);
+
+    reported.verification = ARG_WEIGHT_PENDING;
+    reported.app.applied_known = false;
+    reported.app.verify_error = (ArgStatusError){ARG_UNAVAILABLE, "Original Unit unverified"};
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(!view->app.applied_known && view->app.verify_error.result == ARG_UNAVAILABLE);
+    assert(view->verification == ARG_WEIGHT_PENDING);
+
+    reported.app.verify_error = (ArgStatusError){ARG_FAILED, "Unable to read cpu.weight"};
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(!view->app.applied_known && view->app.verify_error.result == ARG_FAILED);
+    assert(view->verification == ARG_WEIGHT_PENDING);
+
+    /* An ENOENT repair had no old weight to restore. No rollback was sent. */
+    const char *reason = "Previous cpu.weight unknown before ENOENT repair";
+    reported.agent.applied = 325;
+    reported.agent.rollback = ARG_WEIGHT_ROLLBACK_NONE;
+    reported.agent.rollback_error = (ArgStatusError){ARG_UNAVAILABLE, reason};
+    reported.app = (ArgWeightSliceView){.applied_known = true, .applied = 100};
+    reported.verification = ARG_WEIGHT_MISMATCH;
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(view->agent.rollback == ARG_WEIGHT_ROLLBACK_NONE);
+    assert(view->agent.rollback_error.result == ARG_UNAVAILABLE);
+    assert(view->agent.rollback_error.detail && strcmp(view->agent.rollback_error.detail, reason) == 0);
+    assert(view->verification == ARG_WEIGHT_MISMATCH);
+
+    /* The same rollback state can also carry a result with no rollback issue. */
+    reported.agent.update = ARG_WEIGHT_UPDATE_UNCHANGED;
+    reported.agent.rollback_error = (ArgStatusError){0};
+    view = publish_weight_fixture(&snapshot, reported);
+    assert(view->agent.rollback == ARG_WEIGHT_ROLLBACK_NONE);
+    assert(view->agent.rollback_error.result == ARG_OK && !view->agent.rollback_error.detail);
+}
+
 static void test_exit_contract(void)
 {
     ArgInstanceView rows[] = {
@@ -347,6 +448,7 @@ int main(void)
     test_installation_contract();
     test_install_and_run_contract();
     test_weight_contract();
+    test_weight_verification_contract();
     test_exit_contract();
     return 0;
 }

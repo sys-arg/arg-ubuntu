@@ -309,7 +309,10 @@ typedef enum {
 /* applied is the reobserved kernel value when applied_known is true, also
  * after rollback. REQUESTED records a write request. CHANGED indicates an
  * observed change. The three errors describe independent stages of the last
- * attempt.
+ * attempt. ROLLBACK_NONE means no rollback was requested. If ENOENT repair
+ * had no observed prior weight, publish ROLLBACK_NONE with ARG_UNAVAILABLE
+ * and the reason in rollback_error. Controller and TUI must preserve and
+ * surface this diagnostic even when rollback is ROLLBACK_NONE.
  */
 typedef struct {
     bool applied_known;
@@ -323,9 +326,22 @@ typedef struct {
 
 /* desired is the validated, persisted selection and pair. A storage failure
  * leaves the prior desired and kernel values in place and fails the request.
- * Rollback preserves desired. Both reads must match it for APPLIED. If both
- * reads are known and either differs from desired, report MISMATCH. Missing
- * reads or unknown desired give PENDING. Policy owns these decisions.
+ * Rollback preserves desired. The policy module supplies verification.
+ * Controller and TUI carry that state through without deriving it from
+ * applied_known or comparing the applied and desired values.
+ *
+ * An unsettled apply or rollback keeps verification PENDING even if both
+ * applied values are known. Policy defers competing writes and rejects new
+ * policy requests with ARG_BUSY while waiting. To settle a timed-out write,
+ * observe its requested cpu.weight on the original Unit. A time limit or
+ * Controller recreation is not evidence of cancellation or completion.
+ * Observing the target is a kernel check and does not prove that D-Bus has
+ * no outstanding requests.
+ *
+ * Once no write is unsettled, policy verifies both Unit identities and
+ * kernel values. Report APPLIED if both values match desired, or MISMATCH
+ * if either differs. Unknown desired, an unverified Unit, or a missing
+ * measurement keeps verification PENDING.
  */
 typedef struct {
     bool desired_known;
