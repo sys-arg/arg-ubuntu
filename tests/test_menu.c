@@ -17,13 +17,18 @@ typedef struct {
     ArgInstallResponse response;
     ArgInstallTarget targets[SETUP_TARGET_LIMIT];
     ArgRequestId submitted;
+    ArgResult submit_result;
+    size_t attempts;
     size_t approvals;
 } Recorder;
 
 static ArgResult record(void *data, const ArgControllerRequest *request, ArgRequestId *id)
 {
     Recorder *recorder = data;
+    ++recorder->attempts;
     recorder->request = *request;
+    if (recorder->submit_result != ARG_OK)
+        return recorder->submit_result;
     if (request->kind == ARG_CTL_INSTALL_SELECTION) {
         size_t count = request->data.selection.count;
         assert(count <= SETUP_TARGET_LIMIT);
@@ -55,16 +60,43 @@ static void press(Screens *ui, const ArgTuiSnapshot *snapshot, Recorder *recorde
     press_at(ui, snapshot, recorder, key, 80, 22);
 }
 
+static const ArgProgramView run_programs[] = {
+    {.id = "codex", .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_ABSENT,
+     .issue = ARG_PROGRAM_ISSUE_NOT_FOUND},
+    {.id = "claude", .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_PRESENT,
+     .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_FAILED},
+    {.id = "chrome", .group = ARG_GROUP_APP, .presence = ARG_PROGRAM_PRESENT,
+     .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_PASSED},
+};
+
+static ArgTuiSnapshot run_snapshot(void)
+{
+    return (ArgTuiSnapshot){.programs = run_programs,
+                            .program_count = sizeof(run_programs) / sizeof(*run_programs)};
+}
+
+static void publish_ready_program(ArgTuiSnapshot *snapshot, ArgProgramView *programs,
+                                  ArgProgramId id)
+{
+    memcpy(programs, run_programs, sizeof(run_programs));
+    for (size_t i = 0; i < snapshot->program_count; ++i) {
+        ArgProgramView *program = &programs[i];
+        if (strcmp(program->id, id) == 0) {
+            program->presence = ARG_PROGRAM_PRESENT;
+            program->executable = ARG_CHECK_PASSED;
+            program->runtime = ARG_CHECK_PASSED;
+            program->issue = ARG_PROGRAM_ISSUE_NONE;
+            program->detail = NULL;
+            snapshot->programs = programs;
+            return;
+        }
+    }
+    assert(!"Unknown installation target");
+}
+
 static void test_run(void)
 {
-    const ArgProgramView programs[] = {
-        {.id = "codex", .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_ABSENT},
-        {.id = "claude", .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_PRESENT,
-         .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_FAILED},
-        {.id = "chrome", .group = ARG_GROUP_APP, .presence = ARG_PROGRAM_PRESENT,
-         .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_PASSED},
-    };
-    ArgTuiSnapshot snapshot = {.programs = programs, .program_count = 3};
+    ArgTuiSnapshot snapshot = run_snapshot();
     Screens ui = {0};
     Recorder recorder = {0};
     screens_open(&ui, MENU_RUN);
@@ -88,8 +120,13 @@ static void test_run(void)
     assert(recorder.request.kind == ARG_CTL_INSTALL_ONE);
     assert(recorder.request.data.install.run_after_ready);
     assert(strcmp(recorder.request.data.install.target.data.program, "codex") == 0);
+    assert(ui.setup_id == 1 && ui.run_id == 1);
+    ArgProgramView programs[sizeof(run_programs) / sizeof(*run_programs)];
+    publish_ready_program(&snapshot, programs, recorder.request.data.install.target.data.program);
+    snapshot.run_request = (ArgRequestStatus){.id = 1, .state = ARG_REQUEST_SUCCEEDED};
     snapshot.setup = (ArgSetupView){.phase = ARG_SETUP_SUCCEEDED,
-                                  .request = {.id = 1, .state = ARG_REQUEST_SUCCEEDED}};
+                                  .request = snapshot.run_request,
+                                  .resume = {.program = "codex", .state = ARG_RESUME_SUCCEEDED}};
     screens_sync(&ui, &snapshot);
     assert(recorder.submitted == 1);
     press(&ui, &snapshot, &recorder, 27);
@@ -101,6 +138,141 @@ static void test_run(void)
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.submitted == 2 && recorder.request.data.command.type == ARG_COMMAND_RUN);
     assert(strcmp(recorder.request.data.command.data.program, "chrome") == 0);
+}
+
+static void choose_run_group(Screens *ui, const ArgTuiSnapshot *snapshot,
+                             Recorder *recorder, ArgGroupId group)
+{
+    screens_open(ui, MENU_RUN);
+    press(ui, snapshot, recorder, KEY_HOME);
+    if (group == ARG_GROUP_APP)
+        press(ui, snapshot, recorder, KEY_DOWN);
+    press(ui, snapshot, recorder, '\n');
+    screens_sync(ui, snapshot);
+    assert(ui->page == (group == ARG_GROUP_AGENT ? SCREEN_AGENT : SCREEN_APP));
+}
+
+static void expect_chrome_run(const Screens *ui, const Recorder *recorder, ArgRequestId id)
+{
+    assert(ui->run_id == id && recorder->submitted == id);
+    assert(recorder->request.kind == ARG_CTL_COMMAND &&
+           recorder->request.data.command.type == ARG_COMMAND_RUN);
+    assert(strcmp(recorder->request.data.command.data.program, "chrome") == 0);
+}
+
+static void choose_codex_install(Screens *ui, const ArgTuiSnapshot *snapshot, Recorder *recorder)
+{
+    choose_run_group(ui, snapshot, recorder, ARG_GROUP_AGENT);
+    press(ui, snapshot, recorder, '\n');
+    assert(ui->page == SCREEN_RUN_INSTALL);
+    press(ui, snapshot, recorder, KEY_DOWN);
+}
+
+static void test_install_and_run_reserves_both_request_ids(void)
+{
+    ArgTuiSnapshot snapshot = run_snapshot();
+    Screens ui = {0};
+    Recorder recorder = {0};
+    choose_run_group(&ui, &snapshot, &recorder, ARG_GROUP_APP);
+    press(&ui, &snapshot, &recorder, '\n');
+    expect_chrome_run(&ui, &recorder, 1);
+    snapshot.run_request = (ArgRequestStatus){.id = 1, .state = ARG_REQUEST_SUCCEEDED};
+
+    choose_codex_install(&ui, &snapshot, &recorder);
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.page == SCREEN_SETUP_PROGRESS && recorder.submitted == 2);
+    assert(recorder.request.kind == ARG_CTL_INSTALL_ONE && recorder.request.data.install.run_after_ready);
+    assert(strcmp(recorder.request.data.install.target.data.program, "codex") == 0);
+    assert(ui.setup_id == 2 && ui.run_id == 2);
+
+    /* The previous completed Run remains published until the new request is visible. */
+    choose_run_group(&ui, &snapshot, &recorder, ARG_GROUP_APP);
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.input_result == ARG_BUSY && recorder.attempts == 2);
+
+    snapshot.run_request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_PENDING};
+    snapshot.setup = (ArgSetupView){.phase = ARG_SETUP_INSTALLING, .request = snapshot.run_request,
+                                  .resume = {.program = "codex", .state = ARG_RESUME_WAITING}};
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.input_result == ARG_BUSY && recorder.attempts == 2);
+
+    ArgProgramView programs[sizeof(run_programs) / sizeof(*run_programs)];
+    publish_ready_program(&snapshot, programs, snapshot.setup.resume.program);
+    snapshot.run_request.state = ARG_REQUEST_SUCCEEDED;
+    snapshot.setup.request.state = ARG_REQUEST_SUCCEEDED;
+    snapshot.setup.phase = ARG_SETUP_SUCCEEDED;
+    snapshot.setup.resume.state = ARG_RESUME_SUCCEEDED;
+    screens_sync(&ui, &snapshot);
+    assert(!screen_pending(&snapshot.run_request, ui.run_id) && recorder.attempts == 2);
+    press(&ui, &snapshot, &recorder, '\n');
+    expect_chrome_run(&ui, &recorder, 3);
+    assert(recorder.attempts == 3 && ui.setup_id == 2);
+}
+
+static void test_install_and_run_rejection_preserves_request_ids(void)
+{
+    ArgTuiSnapshot snapshot = run_snapshot();
+    snapshot.setup = (ArgSetupView){.phase = ARG_SETUP_CONTINUED,
+                                   .request = {.id = 1, .state = ARG_REQUEST_SUCCEEDED}};
+    snapshot.run_request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_SUCCEEDED};
+    Screens ui = {.setup_id = 1, .run_id = 2};
+    Recorder recorder = {.submitted = 2, .attempts = 2, .submit_result = ARG_UNAVAILABLE};
+
+    choose_codex_install(&ui, &snapshot, &recorder);
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.page == SCREEN_RUN_INSTALL && ui.input_result == ARG_UNAVAILABLE);
+    assert(recorder.attempts == 3 && recorder.submitted == 2);
+    assert(recorder.request.kind == ARG_CTL_INSTALL_ONE && recorder.request.data.install.run_after_ready);
+    assert(ui.setup_id == 1 && ui.run_id == 2);
+
+    recorder.submit_result = ARG_OK;
+    choose_run_group(&ui, &snapshot, &recorder, ARG_GROUP_APP);
+    press(&ui, &snapshot, &recorder, '\n');
+    expect_chrome_run(&ui, &recorder, 3);
+    assert(recorder.attempts == 4 && ui.setup_id == 1);
+}
+
+static void test_install_and_run_terminal_results_survive_retry(void)
+{
+    const struct {
+        ArgSetupPhase phase;
+        ArgRequestState setup_state;
+        ArgRunResumeState resume;
+    } outcomes[] = {
+        {ARG_SETUP_FAILED, ARG_REQUEST_FAILED, ARG_RESUME_SKIPPED},
+        {ARG_SETUP_SUCCEEDED, ARG_REQUEST_PARTIAL, ARG_RESUME_FAILED},
+        {ARG_SETUP_SUCCEEDED, ARG_REQUEST_PARTIAL, ARG_RESUME_SKIPPED},
+    };
+
+    for (size_t i = 0; i < sizeof(outcomes) / sizeof(*outcomes); ++i) {
+        ArgTuiSnapshot snapshot = run_snapshot();
+        snapshot.run_request = (ArgRequestStatus){.id = 1, .state = ARG_REQUEST_SUCCEEDED};
+        Screens ui = {.run_id = 1};
+        Recorder recorder = {.submitted = 1, .attempts = 1};
+        choose_codex_install(&ui, &snapshot, &recorder);
+        press(&ui, &snapshot, &recorder, '\n');
+        assert(recorder.submitted == 2 && ui.page == SCREEN_SETUP_PROGRESS);
+        snapshot.run_request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_FAILED};
+        snapshot.setup = (ArgSetupView){
+            .phase = outcomes[i].phase, .request = {.id = 2, .state = outcomes[i].setup_state},
+            .resume = {.program = "codex", .state = outcomes[i].resume},
+        };
+        screens_sync(&ui, &snapshot);
+        assert(!screen_pending(&snapshot.run_request, ui.run_id) && recorder.attempts == 2);
+
+        press(&ui, &snapshot, &recorder, KEY_DOWN);
+        press(&ui, &snapshot, &recorder, '\n');
+        assert(recorder.request.kind == ARG_CTL_RETRY_SETUP && recorder.request.data.retry_id == 2);
+        assert(recorder.submitted == 3 && ui.setup_id == 3 && ui.run_id == 2);
+        snapshot.setup = (ArgSetupView){.phase = ARG_SETUP_SUCCEEDED,
+                                      .request = {.id = 3, .state = ARG_REQUEST_SUCCEEDED}};
+        screens_sync(&ui, &snapshot);
+        assert(recorder.attempts == 3);
+        choose_run_group(&ui, &snapshot, &recorder, ARG_GROUP_APP);
+        press(&ui, &snapshot, &recorder, '\n');
+        expect_chrome_run(&ui, &recorder, 4);
+        assert(recorder.attempts == 4 && ui.setup_id == 3);
+    }
 }
 
 static void test_stop(void)
@@ -156,10 +328,11 @@ static void test_setup(void)
          .selectable = true},
     };
     ArgTuiSnapshot snapshot = {.setup = {.phase = ARG_SETUP_CHOOSING, .targets = targets,
-                                        .target_count = 2}};
-    ArgInstallApproval approval = {.id = 40, .install_id = 2, .target = targets[0].target};
-    Recorder recorder = {0};
-    Screens ui = {0};
+                                        .target_count = 2},
+                               .run_request = {.id = 1, .state = ARG_REQUEST_SUCCEEDED}};
+    ArgInstallApproval approval = {.id = 40, .install_id = 3, .target = targets[0].target};
+    Recorder recorder = {.submitted = 1, .attempts = 1};
+    Screens ui = {.run_id = 1};
     screens_sync(&ui, &snapshot);
     press(&ui, &snapshot, &recorder, KEY_DOWN);
     press(&ui, &snapshot, &recorder, '\n');
@@ -177,16 +350,18 @@ static void test_setup(void)
     press(&ui, &snapshot, &recorder, KEY_HOME);
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.request.kind == ARG_CTL_INSTALL_SELECTION);
+    assert(ui.setup_id == 2 && ui.run_id == 1);
     assert(recorder.request.data.selection.count == 2);
     assert(same_target(recorder.targets[0], targets[1].target));
     assert(same_target(recorder.targets[1], targets[0].target));
-    snapshot.setup.request = (ArgRequestStatus){.id = 1, .state = ARG_REQUEST_PARTIAL};
+    snapshot.setup.request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_PARTIAL};
     snapshot.setup.phase = ARG_SETUP_PARTIAL;
     screens_sync(&ui, &snapshot);
     press(&ui, &snapshot, &recorder, KEY_DOWN);
     press(&ui, &snapshot, &recorder, '\n');
-    assert(recorder.request.kind == ARG_CTL_RETRY_SETUP && recorder.request.data.retry_id == 1);
-    snapshot.setup.request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_PENDING};
+    assert(recorder.request.kind == ARG_CTL_RETRY_SETUP && recorder.request.data.retry_id == 2);
+    assert(ui.setup_id == 3 && ui.run_id == 1);
+    snapshot.setup.request = (ArgRequestStatus){.id = 3, .state = ARG_REQUEST_PENDING};
     snapshot.setup.phase = ARG_SETUP_INSTALLING;
     snapshot.setup.approval = &approval;
     assert(screens_sync(&ui, &snapshot) && ui.page == SCREEN_APPROVAL);
@@ -198,9 +373,20 @@ static void test_setup(void)
     press(&ui, &snapshot, &recorder, KEY_DOWN);
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.approvals == 1 && recorder.response.approval_id == 41 &&
-           recorder.response.install_id == 2 && recorder.response.decision == ARG_APPROVAL_ACCEPT);
+           recorder.response.install_id == 3 && recorder.response.decision == ARG_APPROVAL_ACCEPT);
     screens_sync(&ui, &snapshot);
     assert(ui.page == SCREEN_SETUP_PROGRESS && recorder.approvals == 1);
+    snapshot.setup.approval = NULL;
+    snapshot.setup.phase = ARG_SETUP_SUCCEEDED;
+    snapshot.setup.request.state = ARG_REQUEST_SUCCEEDED;
+    press(&ui, &snapshot, &recorder, 27);
+    assert(ui.page == SCREEN_SETUP);
+    press(&ui, &snapshot, &recorder, KEY_HOME);
+    press(&ui, &snapshot, &recorder, KEY_DOWN);
+    press(&ui, &snapshot, &recorder, KEY_DOWN);
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(recorder.request.kind == ARG_CTL_CONTINUE_SETUP);
+    assert(recorder.submitted == 4 && ui.setup_id == 4 && ui.run_id == 1);
 }
 
 static void test_weight_exit_help(void)
@@ -321,7 +507,10 @@ int main(void)
     assert(MENU_COUNT == sizeof(names) / sizeof(*names));
     for (size_t i = 0; i < MENU_COUNT; ++i)
         assert(strcmp(arg_menu[i].name, names[i]) == 0);
+    test_install_and_run_reserves_both_request_ids();
     test_run();
+    test_install_and_run_rejection_preserves_request_ids();
+    test_install_and_run_terminal_results_survive_retry();
     test_stop();
     test_setup();
     test_setup_drops_enter_when_selected_action_changes();

@@ -172,8 +172,11 @@ void screens_run_action(Screens *ui, const ArgTuiSnapshot *snapshot,
                 .run_after_ready = true,
             },
         };
-        if (screen_submit(ui, ctl, request, &ui->setup_id))
+        if (screen_submit(ui, ctl, request, &ui->setup_id)) {
+            /* Install-and-run reserves both Setup and Run under this ID. */
+            ui->run_id = ui->setup_id;
             screens_setup_progress(ui, previous);
+        }
         return;
     }
 

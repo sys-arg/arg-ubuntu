@@ -41,12 +41,16 @@ typedef struct {
     int commands;
     ArgTuiSnapshot view;
     ArgProgramView programs[COUNT(catalog)];
+    ArgSetupTargetView setup_targets[COUNT(targets)];
     ArgInstanceView instances[2];
     ArgInstallProgress progress[2];
     ArgInstallApproval approval;
     ArgRequestId newest;
     ArgInstallApprovalId newest_approval;
-    bool resumed;
+    ArgRequestId install_run_id; /* Reserves Setup and Run before publication. */
+    bool delay_install_and_run;
+    ArgRequestId delayed_install_id;
+    ArgInstallOne delayed_install;
     bool drop_on_enter;
     bool drop_ready;
     bool finish_install_on_enter;
@@ -103,6 +107,22 @@ static const char *target_id(ArgInstallTarget target)
     return target.kind == ARG_INSTALL_TARGET_DEPENDENCY ? "xterm" : target.data.program;
 }
 
+static ArgProgramView *registry_program(Fixture *fixture, ArgProgramId id)
+{
+    for (size_t i = 0; i < COUNT(fixture->programs); ++i) {
+        if (strcmp(fixture->programs[i].id, id) == 0)
+            return &fixture->programs[i];
+    }
+    return NULL;
+}
+
+static bool registry_ready(const ArgProgramView *program)
+{
+    return program && program->presence == ARG_PROGRAM_PRESENT &&
+           program->executable == ARG_CHECK_PASSED && program->runtime == ARG_CHECK_PASSED &&
+           program->issue == ARG_PROGRAM_ISSUE_NONE;
+}
+
 static void start_install(Fixture *fixture, ArgRequestStatus request, ArgInstallTarget target)
 {
     fixture->view.setup.phase = ARG_SETUP_INSTALLING;
@@ -115,12 +135,57 @@ static void start_install(Fixture *fixture, ArgRequestStatus request, ArgInstall
     };
     fixture->view.setup.items = fixture->progress;
     fixture->view.setup.item_count = 1;
-    fixture->resumed = false;
+}
+
+static void publish_install_one(Fixture *fixture, ArgRequestStatus status, ArgInstallOne install)
+{
+    start_install(fixture, status, install.target);
+    if (install.run_after_ready) {
+        assert(fixture->install_run_id == status.id);
+        fixture->view.run_request = status;
+        fixture->view.setup.resume = (ArgRunResume){.program = install.target.data.program,
+                                                   .state = ARG_RESUME_WAITING};
+    }
+}
+
+static bool request_conflicts(const Fixture *fixture, const ArgControllerRequest *request)
+{
+    const ArgTuiSnapshot *view = &fixture->view;
+    /* Every request supported here needs an area reserved by install-and-run
+     * or conflicts with the Run area. */
+    if (fixture->install_run_id || view->exit.request.state == ARG_REQUEST_PENDING)
+        return true;
+
+    bool setup = view->setup.request.state == ARG_REQUEST_PENDING;
+    bool run = view->run_request.state == ARG_REQUEST_PENDING;
+    bool weight = view->weight_request.state == ARG_REQUEST_PENDING;
+    bool stop = view->stop_request.state == ARG_REQUEST_PENDING;
+    switch (request->kind) {
+    case ARG_CTL_COMMAND:
+        if (request->data.command.type == ARG_COMMAND_RUN)
+            return setup || run || weight || stop;
+        return run || stop;
+    case ARG_CTL_INSTALL_ONE:
+        return setup || run || (request->data.install.run_after_ready && (weight || stop));
+    case ARG_CTL_INSTALL_ALL:
+    case ARG_CTL_INSTALL_SELECTION:
+    case ARG_CTL_RETRY_SETUP:
+    case ARG_CTL_CONTINUE_SETUP:
+        return setup || run;
+    case ARG_CTL_APPLY_WEIGHT:
+        return run || weight;
+    case ARG_CTL_EXIT:
+        return setup || run || weight || stop || view->setup.approval ||
+               view->setup.terminal.phase != ARG_TTY_IDLE;
+    }
+    return false;
 }
 
 static ArgResult submit(void *context, const ArgControllerRequest *request, ArgRequestId *id)
 {
     Fixture *fixture = context;
+    if (request_conflicts(fixture, request))
+        return ARG_BUSY;
     ArgTuiSnapshot *view = &fixture->view;
     ArgRequestStatus status = {.id = ++fixture->newest, .state = ARG_REQUEST_PENDING};
     switch (request->kind) {
@@ -138,11 +203,15 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
     case ARG_CTL_INSTALL_ONE:
         fprintf(stderr, "REQUEST one %s resume=%d\n", target_id(request->data.install.target),
                 request->data.install.run_after_ready);
-        start_install(fixture, status, request->data.install.target);
-        if (request->data.install.run_after_ready) {
-            view->setup.resume = (ArgRunResume){.program = request->data.install.target.data.program,
-                                               .state = ARG_RESUME_WAITING};
-            fixture->resumed = true;
+        if (request->data.install.run_after_ready)
+            fixture->install_run_id = status.id;
+        if (request->data.install.run_after_ready && fixture->delay_install_and_run) {
+            assert(!fixture->delayed_install_id);
+            fixture->delayed_install_id = status.id;
+            fixture->delayed_install = request->data.install;
+            fixture->delay_install_and_run = false;
+        } else {
+            publish_install_one(fixture, status, request->data.install);
         }
         break;
     case ARG_CTL_INSTALL_ALL:
@@ -225,12 +294,79 @@ static ArgGroupMetrics unavailable_metrics(void)
     };
 }
 
+static void verify_installed_target(Fixture *fixture, ArgInstallTarget target)
+{
+    if (target.kind == ARG_INSTALL_TARGET_PROGRAM) {
+        ArgProgramView *program = registry_program(fixture, target.data.program);
+        assert(program);
+        program->presence = ARG_PROGRAM_PRESENT;
+        program->executable = ARG_CHECK_PASSED;
+        program->runtime = ARG_CHECK_PASSED;
+        program->issue = ARG_PROGRAM_ISSUE_NONE;
+        program->detail = NULL;
+    }
+    for (size_t i = 0; i < COUNT(fixture->setup_targets); ++i) {
+        ArgSetupTargetView *row = &fixture->setup_targets[i];
+        if (row->target.kind == target.kind && strcmp(target_id(row->target), target_id(target)) == 0) {
+            row->presence = ARG_PROGRAM_PRESENT;
+            row->selectable = false;
+            row->detail = NULL;
+            break;
+        }
+    }
+}
+
+static void finish_resume(Fixture *fixture, ArgRunResumeState resume, ArgRequestState run,
+                           ArgStatusError error)
+{
+    ArgTuiSnapshot *view = &fixture->view;
+    assert(fixture->install_run_id == view->setup.request.id &&
+           fixture->install_run_id == view->run_request.id &&
+           view->run_request.state == ARG_REQUEST_PENDING);
+    view->setup.resume.state = resume;
+    view->setup.resume.error = error;
+    view->run_request.state = run;
+    view->run_request.error = error;
+    fixture->install_run_id = 0;
+}
+
+static void publish_install_success(Fixture *fixture)
+{
+    ArgSetupView *setup = &fixture->view.setup;
+    ArgInstallProgress *item = &fixture->progress[0];
+    assert(setup->request.state == ARG_REQUEST_PENDING && item->install_id == setup->request.id);
+    verify_installed_target(fixture, item->target);
+    item->state = ARG_INSTALL_ITEM_INSTALLED;
+    item->percent_known = false;
+    setup->phase = ARG_SETUP_SUCCEEDED;
+    setup->request.state = ARG_REQUEST_SUCCEEDED;
+    if (fixture->install_run_id) {
+        assert(item->target.kind == ARG_INSTALL_TARGET_PROGRAM && setup->resume.program &&
+               strcmp(setup->resume.program, item->target.data.program) == 0);
+        assert(registry_ready(registry_program(fixture, setup->resume.program)));
+        finish_resume(fixture, ARG_RESUME_SUCCEEDED, ARG_REQUEST_SUCCEEDED, (ArgStatusError){0});
+    }
+}
+
 static void publish_partial_install(Fixture *fixture)
 {
     ArgSetupView *setup = &fixture->view.setup;
+    setup->approval = NULL;
+    if (fixture->install_run_id) {
+        ArgStatusError error = {ARG_FAILED, "Host authorization failed"};
+        setup->request.state = ARG_REQUEST_FAILED;
+        setup->request.error = error;
+        setup->phase = ARG_SETUP_FAILED;
+        fixture->progress[0].state = ARG_INSTALL_ITEM_FAILED;
+        fixture->progress[0].percent_known = false;
+        fixture->progress[0].failure = ARG_INSTALL_FAILURE_AUTH;
+        fixture->progress[0].error = error;
+        finish_resume(fixture, ARG_RESUME_SKIPPED, ARG_REQUEST_FAILED, error);
+        return;
+    }
     setup->request.state = ARG_REQUEST_PARTIAL;
     setup->phase = ARG_SETUP_PARTIAL;
-    setup->approval = NULL;
+    verify_installed_target(fixture, fixture->progress[0].target);
     fixture->progress[0].state = ARG_INSTALL_ITEM_INSTALLED;
     fixture->progress[0].percent_known = false;
     fixture->progress[1] = (ArgInstallProgress){
@@ -276,19 +412,15 @@ static ArgResult pump(void *context)
     case 'f': publish_approval(fixture, ARG_APPROVAL_VSCODE_TAR_FALLBACK); break;
     case 'i': publish_partial_install(fixture); break;
     case 'j': fixture->finish_install_on_enter = true; break;
-    case 'v':
-        view->setup.request.state = ARG_REQUEST_SUCCEEDED;
-        view->setup.phase = ARG_SETUP_SUCCEEDED;
-        fixture->progress[0].state = ARG_INSTALL_ITEM_INSTALLED;
-        fixture->progress[0].percent_known = false;
-        if (fixture->resumed) {
-            fixture->programs[0].presence = ARG_PROGRAM_PRESENT;
-            fixture->programs[0].executable = ARG_CHECK_PASSED;
-            fixture->programs[0].runtime = ARG_CHECK_PASSED;
-            fixture->programs[0].issue = ARG_PROGRAM_ISSUE_NONE;
-            view->setup.resume.state = ARG_RESUME_SUCCEEDED;
-        }
+    case 'h': fixture->delay_install_and_run = true; break;
+    case 'p':
+        assert(fixture->delayed_install_id);
+        publish_install_one(fixture, (ArgRequestStatus){.id = fixture->delayed_install_id,
+                                                       .state = ARG_REQUEST_PENDING},
+                            fixture->delayed_install);
+        fixture->delayed_install_id = 0;
         break;
+    case 'v': publish_install_success(fixture); break;
     case 'o': {
         ArgInstanceView temp = fixture->instances[0];
         fixture->instances[0] = fixture->instances[1];
@@ -330,23 +462,97 @@ static const ArgTuiSnapshot *get_snapshot(const void *context)
     return &((const Fixture *)context)->view;
 }
 
+static void init_install_views(Fixture *fixture)
+{
+    memcpy(fixture->programs, catalog, sizeof(catalog));
+    memcpy(fixture->setup_targets, targets, sizeof(targets));
+    fixture->view.programs = fixture->programs;
+    fixture->view.program_count = COUNT(fixture->programs);
+    fixture->view.setup.targets = fixture->setup_targets;
+    fixture->view.setup.target_count = COUNT(fixture->setup_targets);
+}
+
+static void check_busy_without_changes(Fixture *fixture, const ArgControllerRequest *request)
+{
+    unsigned char before[sizeof(*fixture)];
+    memcpy(before, fixture, sizeof(before));
+    ArgRequestId id = 99;
+    assert(submit(fixture, request, &id) == ARG_BUSY);
+    assert(id == 99 && memcmp(before, fixture, sizeof(before)) == 0);
+}
+
+static void fixture_event(Fixture *fixture, int writer, char event)
+{
+    assert(write(writer, &event, 1) == 1);
+    assert(pump(fixture) == ARG_OK);
+}
+
+static void check_install_and_run_contract(ArgProgramId program_id)
+{
+    int commands[2];
+    assert(pipe(commands) == 0);
+    Fixture fixture = {.commands = commands[0]};
+    init_install_views(&fixture);
+    const ArgControllerRequest chrome = {.kind = ARG_CTL_COMMAND,
+        .data.command = {.type = ARG_COMMAND_RUN, .data.program = "chrome"}};
+    const ArgControllerRequest install = {.kind = ARG_CTL_INSTALL_ONE,
+        .data.install = {.target = {.data.program = program_id}, .run_after_ready = true}};
+    ArgRequestId id;
+    assert(submit(&fixture, &chrome, &id) == ARG_OK && id == 1);
+    fixture_event(&fixture, commands[1], 'h');
+    assert(submit(&fixture, &install, &id) == ARG_OK && id == 2);
+    assert(fixture.install_run_id == 2 && fixture.view.setup.request.state == ARG_REQUEST_NONE);
+    assert(fixture.view.run_request.id == 1 && fixture.view.run_request.state == ARG_REQUEST_SUCCEEDED);
+    check_busy_without_changes(&fixture, &chrome);
+
+    fixture_event(&fixture, commands[1], 'p');
+    assert(fixture.install_run_id == 2 && fixture.view.setup.request.id == 2 &&
+           fixture.view.setup.request.state == ARG_REQUEST_PENDING &&
+           fixture.view.run_request.id == 2 && fixture.view.run_request.state == ARG_REQUEST_PENDING);
+    assert(registry_program(&fixture, program_id)->presence == ARG_PROGRAM_ABSENT);
+    check_busy_without_changes(&fixture, &chrome);
+
+    unsigned char before[sizeof(fixture.programs)];
+    memcpy(before, fixture.programs, sizeof(before));
+    fixture_event(&fixture, commands[1], 'v');
+    assert(fixture.install_run_id == 0 && fixture.view.setup.request.id == 2 &&
+           fixture.view.setup.request.state == ARG_REQUEST_SUCCEEDED &&
+           fixture.view.run_request.id == 2 && fixture.view.run_request.state == ARG_REQUEST_SUCCEEDED);
+    assert(fixture.view.setup.resume.state == ARG_RESUME_SUCCEEDED &&
+           strcmp(fixture.view.setup.resume.program, program_id) == 0);
+    assert(fixture.progress[0].state == ARG_INSTALL_ITEM_INSTALLED &&
+           strcmp(target_id(fixture.progress[0].target), program_id) == 0);
+    const ArgProgramView *installed = registry_program(&fixture, program_id);
+    assert(registry_ready(installed) && installed->detail == NULL);
+    for (size_t i = 0; i < COUNT(fixture.programs); ++i) {
+        if (&fixture.programs[i] != installed)
+            assert(memcmp(before + i * sizeof(*installed), &fixture.programs[i], sizeof(*installed)) == 0);
+    }
+    assert(submit(&fixture, &chrome, &id) == ARG_OK && id == 3);
+    assert(fixture.view.run_request.id == 3 && fixture.view.run_request.state == ARG_REQUEST_SUCCEEDED);
+    close(commands[0]);
+    close(commands[1]);
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && strcmp(argv[1], "check-contract") == 0) {
+        check_install_and_run_contract("codex");
+        check_install_and_run_contract("vscode");
+        return EXIT_SUCCESS;
+    }
     assert(argc == 3);
     Fixture fixture = {.commands = atoi(argv[1]), .newest_approval = 100};
     active_fixture = &fixture;
     int flags = fcntl(fixture.commands, F_GETFL);
     assert(flags != -1 && fcntl(fixture.commands, F_SETFL, flags | O_NONBLOCK) == 0);
-    memcpy(fixture.programs, catalog, sizeof(catalog));
     fixture.instances[0] = (ArgInstanceView){.id = {{0, 101}}, .program = "codex",
                                             .state = ARG_INSTANCE_FAILED, .stop_available = true};
     fixture.instances[1] = (ArgInstanceView){.id = {{0, 202}}, .program = "codex",
                                             .state = ARG_INSTANCE_CLEANUP_FAILED, .stop_available = true};
     fixture.view = (ArgTuiSnapshot){
-        .programs = fixture.programs, .program_count = COUNT(catalog),
         .instances = fixture.instances, .instance_count = COUNT(fixture.instances),
-        .setup = {.phase = strcmp(argv[2], "setup") == 0 ? ARG_SETUP_CHOOSING : ARG_SETUP_INACTIVE,
-                  .targets = targets, .target_count = COUNT(targets)},
+        .setup = {.phase = strcmp(argv[2], "setup") == 0 ? ARG_SETUP_CHOOSING : ARG_SETUP_INACTIVE},
         .weight = {
             .desired_known = true, .desired = {250, 250},
             .desired_selection = {.mode = ARG_WEIGHT_CUSTOM, .custom_agent_percent = 50},
@@ -360,6 +566,7 @@ int main(int argc, char *argv[])
         .app_metrics = {.running = 1, .monitored = 1, .cpu_percent = {ARG_METRIC_VALID, 0},
                         .cpu_share.state = ARG_METRIC_IDLE, .memory_mib.state = ARG_METRIC_UNAVAILABLE},
     };
+    init_install_views(&fixture);
     ArgActivityLog *log = arg_log_create();
     ArgLogEntry entry = {.level = ARG_LOG_INFO, .message = "Screen fixture started"};
     assert(log && arg_log_append(log, &entry) == ARG_OK);

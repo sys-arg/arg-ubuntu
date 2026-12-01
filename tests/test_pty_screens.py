@@ -134,7 +134,9 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(menu, ["Run", "Weight", "Monitor", "Stop", "Help", "Exit"])
         run = self.press(ENTER, "ARG / Run", ">Agent", "|App")
         self.assertNotIn("Codex CLI", run)
-        agent = self.press(ENTER, ">Codex CLI", "Claude Code: Installed / Not ready", "xterm is required")
+
+        agent = self.press(ENTER, "ARG / Run / Agent", ">Codex CLI",
+                           "Claude Code: Installed / Not ready", "xterm is required")
         self.assertNotIn("Google Chrome", agent)
         self.press(DOWN, ">Claude Code")
         self.press(ESC, "ARG / Run / Standard", ">Agent")
@@ -149,6 +151,58 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertNotIn("Claude Code", app)
         self.press(ENTER, "Run request: Succeeded")
         self.assertEqual(self.requests, ["one codex resume=1", "run chrome"])
+        self.expect_exit()
+
+    def test_run_after_install_and_run_releases_reserved_request(self):
+        self.start()
+        self.press(ENTER + DOWN + ENTER, "ARG / Run / App", ">Google Chrome")
+        self.press(ENTER, "Run request: Succeeded")
+        self.assertEqual(self.requests, ["run chrome"])
+        self.publish(b"h", "ARG / Run / App", "Run request: Succeeded")
+
+        self.press(ESC, "ARG / Run / Standard", ">App")
+        self.press(UP + ENTER + ENTER, "ARG / Install and Run", ">Cancel", "Install Codex CLI")
+        self.press(DOWN + ENTER, "ARG / Installation", "Installation request: Accepted, awaiting status")
+        expected = ["run chrome", "one codex resume=1"]
+        self.assertEqual(self.requests, expected)
+
+        self.press(ESC, "ARG / Run / Agent", ">Codex CLI")
+        self.press(ESC, "ARG / Run / Standard", ">Agent")
+        self.press(DOWN + ENTER, "ARG / Run / App", ">Google Chrome",
+                   "Run request: Accepted, awaiting status")
+        self.press(ENTER, "Request: Busy")
+        self.assertEqual(self.requests, expected)
+
+        self.publish(b"p", "Run request: Pending", "Automatic Run: Waiting for Ready")
+        self.press(ENTER, "Request: Busy", "Run request: Pending")
+        self.assertEqual(self.requests, expected)
+
+        self.publish(b"v", "Run request: Succeeded", "Automatic Run: Succeeded")
+        self.assertEqual(self.requests, expected)
+        self.press(ENTER, "Run request: Succeeded")
+        self.assertEqual(self.requests, [*expected, "run chrome"])
+        self.expect_exit()
+
+    def test_fixture_submit_enforces_install_and_run_contract(self):
+        result = subprocess.run([self.driver, "check-contract"], capture_output=True, text=True,
+                                timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [
+            "REQUEST run chrome", "REQUEST one codex resume=1", "REQUEST run chrome",
+            "REQUEST run chrome", "REQUEST one vscode resume=1", "REQUEST run chrome",
+        ])
+
+    def test_vscode_install_and_run_leaves_codex_absent(self):
+        self.start()
+        self.press(ENTER + DOWN + ENTER, ">Google Chrome", "Visual Studio Code: Not installed")
+        self.press(DOWN + ENTER, ">Cancel", "Install Visual Studio Code")
+        self.press(DOWN + ENTER, "Visual Studio Code: In progress (37%)", "Automatic Run: Waiting for Ready")
+        self.publish(b"v", "Installation complete", "Automatic Run: Succeeded")
+        self.press(ESC, ">Visual Studio Code", "Visual Studio Code: Installed / Ready",
+                   "Run request: Succeeded")
+        self.press(ESC, "ARG / Run / Standard", ">App")
+        self.press(UP + ENTER, "ARG / Run / Agent", "Codex CLI: Not installed")
+        self.assertEqual(self.requests, ["one vscode resume=1"])
         self.expect_exit()
 
     def test_setup_install_all_approvals_retry_and_continue(self):
