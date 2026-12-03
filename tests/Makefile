@@ -52,7 +52,7 @@ tests/.build/state_io.o: src/state_io.c tests/Makefile | tests/.build
 
 tests/.build/test_application_registry: tests/.build/application_registry.o tests/.build/state_io.o
 tests/.build/test_application_registry: LDLIBS += $(shell pkg-config --libs libsystemd json-c) -pthread
-tests/.build/test_application_registry: LDFLAGS += -Wl,--wrap=open,--wrap=openat,--wrap=fstat,--wrap=calloc
+tests/.build/test_application_registry: LDFLAGS += -Wl,--wrap=open,--wrap=__open_2,--wrap=openat,--wrap=fstat,--wrap=fstatat,--wrap=calloc,--wrap=getcwd,--wrap=pread
 tests/.build/test_application_registry: LDFLAGS += -Wl,--wrap=sd_bus_new,--wrap=sd_bus_set_address,--wrap=sd_bus_set_bus_client,--wrap=sd_bus_start
 tests/.build/test_application_registry: LDFLAGS += -Wl,--wrap=sd_bus_set_method_call_timeout,--wrap=sd_bus_call_method_async,--wrap=sd_bus_process,--wrap=sd_bus_wait,--wrap=sd_bus_unref
 tests/.build/test_application_registry: LDFLAGS += -Wl,--wrap=sd_bus_message_get_error,--wrap=sd_bus_message_read

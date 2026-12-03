@@ -97,8 +97,11 @@ typedef struct {
 /* The owner serializes all Registry calls. A scan belongs to the caller after
  * begin; only collect runs on a worker. Transfer it with synchronization
  * (e.g. thread join or a synchronized queue). Keep io live until collect returns.
- * Environment and cwd must be stable during begin. No external probes or
- * filesystem traversal in begin/publish. Absent optional environment is valid.
+ * Environment and cwd must be stable during begin. Relative or empty PATH
+ * elements use the directory pinned at begin. Collect checks those entries
+ * as needed. An earlier candidate without a verifiable absolute path can
+ * leave that lookup Unknown. No external probes or traversal in begin/publish.
+ * Absent optional environment is valid.
  * The collecting thread reaps its own probe children. Keep normal waitpid
  * semantics and do not reap those children from a process-wide handler.
  */
@@ -137,7 +140,8 @@ ArgResult arg_registry_current_view(const ArgRegistry *registry, ArgProgramId id
  * current successful runtime checks. Both reset out on failure. Copy the
  * path and argv before an asynchronous handoff and check generation before
  * delegation. These paths represent observations, so the execution owner must
- * revalidate the path and launch environment when it uses them.
+ * revalidate the path and launch environment when it uses them. Launchers
+ * with PATH dependencies require the same PATH and relative lookup base.
  */
 ArgResult arg_registry_verified_path(const ArgRegistry *registry, ArgProgramId id,
                                      const char **out);

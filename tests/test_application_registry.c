@@ -32,10 +32,37 @@ static bool swap_during_node;
 static int manager_error;
 static bool manager_stalls;
 static unsigned manager_waits;
+static bool check_owner_io;
+static bool deny_cwd_pin;
+static unsigned owner_cwd_pins;
 static sd_bus *const fixture_bus = (sd_bus *)(uintptr_t)1;
 static sd_bus_message *const fixture_message = (sd_bus_message *)(uintptr_t)1;
 static sd_bus_message_handler_t manager_handler;
 static void *manager_userdata;
+
+typedef enum { READ_ERRNO, READ_PARTIAL, READ_EOF, READ_TRUNCATE } ReadFault;
+static struct {
+    struct stat target;
+    off_t offset;
+    size_t size;
+    unsigned remaining;
+    unsigned hits;
+    ReadFault action;
+    int error;
+    const char *truncate_path;
+} read_fault;
+
+static struct {
+    struct stat target;
+    const char *name;
+    unsigned skip;
+    unsigned remaining;
+    unsigned seen;
+    unsigned hits;
+    int error;
+    bool after_manager;
+    bool manager_replied;
+} stat_fault;
 
 static void path(char buffer[PATH_MAX], const char *directory, const char *relative)
 {
@@ -46,6 +73,14 @@ static void path(char buffer[PATH_MAX], const char *directory, const char *relat
 int __real_open(const char *name, int flags, ...);
 int __wrap_open(const char *name, int flags, ...)
 {
+    if (check_owner_io) {
+        assert(!strcmp(name, ".") && flags == (O_PATH | O_DIRECTORY | O_CLOEXEC));
+        ++owner_cwd_pins;
+        if (deny_cwd_pin) {
+            errno = EACCES;
+            return -1;
+        }
+    }
     if (flags & O_CREAT) {
         va_list args;
         va_start(args, flags);
@@ -55,7 +90,7 @@ int __wrap_open(const char *name, int flags, ...)
     }
     static const char *const redirected[] = {
         "/usr/local/bin/codex", "/usr/bin/codex", "/usr/local/bin/claude",
-        "/usr/bin/claude", "/usr/bin/code", "/usr/share/code/bin/code",
+        "/usr/bin/claude", "/usr/bin/code", "/usr/bin/node", "/usr/share/code/bin/code",
         "/usr/share/code/code", "/usr/bin/google-chrome-stable",
         "/usr/bin/google-chrome", "/opt/google/chrome/google-chrome",
         "/opt/google/chrome/chrome", "/usr/bin/xterm", "/usr/bin/systemd-run",
@@ -74,9 +109,25 @@ int __wrap_open(const char *name, int flags, ...)
     return __real_open(name, flags);
 }
 
+/* An optimized glibc build uses this entry point for two-argument open()
+ * calls with variable flags. Keep those calls within the same fixture. */
+int __wrap___open_2(const char *name, int flags)
+{
+    assert(!(flags & O_CREAT) && (flags & O_TMPFILE) != O_TMPFILE);
+    return __wrap_open(name, flags);
+}
+
+char *__real_getcwd(char *buffer, size_t size);
+char *__wrap_getcwd(char *buffer, size_t size)
+{
+    assert(!check_owner_io);
+    return __real_getcwd(buffer, size);
+}
+
 int __real_openat(int directory, const char *name, int flags, ...);
 int __wrap_openat(int directory, const char *name, int flags, ...)
 {
+    assert(!check_owner_io);
     if (flags & O_CREAT) {
         va_list args;
         va_start(args, flags);
@@ -101,9 +152,107 @@ int __wrap_openat(int directory, const char *name, int flags, ...)
 }
 
 int __real_fstat(int fd, struct stat *info);
+
+static void inject_stat(const char *target, const char *name, unsigned skip,
+                        int error, unsigned count, bool after_manager)
+{
+    assert(stat(target, &stat_fault.target) == 0);
+    stat_fault.name = name;
+    stat_fault.skip = skip;
+    stat_fault.remaining = count;
+    stat_fault.seen = 0;
+    stat_fault.hits = 0;
+    stat_fault.error = error;
+    stat_fault.after_manager = after_manager;
+    stat_fault.manager_replied = false;
+}
+
+static bool stat_injected(const struct stat *info, const char *name)
+{
+    if (!stat_fault.remaining || (stat_fault.after_manager && !stat_fault.manager_replied) ||
+        (name && !stat_fault.name) || (!name && stat_fault.name) ||
+        (name && strcmp(name, stat_fault.name)) ||
+        info->st_dev != stat_fault.target.st_dev || info->st_ino != stat_fault.target.st_ino)
+        return false;
+    if (++stat_fault.seen <= stat_fault.skip)
+        return false;
+    --stat_fault.remaining;
+    ++stat_fault.hits;
+    errno = stat_fault.error;
+    return true;
+}
+
+static void finish_stat_fault(unsigned hits)
+{
+    assert(stat_fault.hits == hits);
+    stat_fault.remaining = 0;
+}
+
+int __real_fstatat(int fd, const char *name, struct stat *info, int flags);
+int __wrap_fstatat(int fd, const char *name, struct stat *info, int flags)
+{
+    assert(!check_owner_io);
+    struct stat parent;
+    if (stat_fault.remaining && stat_fault.name && fd != AT_FDCWD &&
+        __real_fstat(fd, &parent) == 0 && stat_injected(&parent, name))
+        return -1;
+    return __real_fstatat(fd, name, info, flags);
+}
+
+ssize_t __real_pread(int fd, void *buffer, size_t size, off_t offset);
+ssize_t __wrap_pread(int fd, void *buffer, size_t size, off_t offset)
+{
+    assert(!check_owner_io);
+    struct stat info;
+    if (!read_fault.remaining || offset != read_fault.offset ||
+        (read_fault.size && size != read_fault.size) || __real_fstat(fd, &info) < 0 ||
+        info.st_dev != read_fault.target.st_dev || info.st_ino != read_fault.target.st_ino)
+        return __real_pread(fd, buffer, size, offset);
+
+    --read_fault.remaining;
+    ++read_fault.hits;
+    switch (read_fault.action) {
+    case READ_ERRNO:
+        errno = read_fault.error;
+        return -1;
+    case READ_PARTIAL:
+        assert(size > 1);
+        return __real_pread(fd, buffer, size / 2, offset);
+    case READ_EOF:
+        return 0;
+    case READ_TRUNCATE: {
+        ssize_t count = __real_pread(fd, buffer, size, offset);
+        assert(count == (ssize_t)size && truncate(read_fault.truncate_path, 0) == 0);
+        return count;
+    }
+    }
+    abort();
+}
+
+static void inject_read(const char *path, off_t offset, size_t size, ReadFault action,
+                        int error, unsigned count)
+{
+    assert(stat(path, &read_fault.target) == 0);
+    read_fault.offset = offset;
+    read_fault.size = size;
+    read_fault.action = action;
+    read_fault.error = error;
+    read_fault.truncate_path = path;
+    read_fault.remaining = count;
+    read_fault.hits = 0;
+}
+
+static void finish_read_fault(unsigned hits)
+{
+    assert(read_fault.hits == hits);
+    read_fault.remaining = 0;
+}
+
 int __wrap_fstat(int fd, struct stat *info)
 {
     int result = __real_fstat(fd, info);
+    if (result == 0 && stat_injected(info, NULL))
+        return -1;
     if (result == 0 && fixture_mode && info->st_dev == probe_inode.st_dev &&
         info->st_ino == probe_inode.st_ino)
         info->st_uid = 0; /* Simulates the system ownership of fixed GUI tools. */
@@ -216,8 +365,12 @@ int __wrap_sd_bus_process(sd_bus *bus, sd_bus_message **message)
         return __real_sd_bus_process(bus, message);
     if (manager_stalls)
         return 0;
+    stat_fault.manager_replied = true;
     if (swap_during_manager) {
-        assert(rename(swap_from, swap_target) == 0);
+        if (*swap_from)
+            assert(rename(swap_from, swap_target) == 0);
+        else
+            assert(unlink(swap_target) == 0);
         swap_during_manager = false;
         *swap_target = '\0';
     }
@@ -320,7 +473,7 @@ static void content(const char *name, const char *text, mode_t mode)
 }
 
 static void copy_elf_fixture(const char *name, const char *source,
-                             const char *markers, mode_t mode)
+                             mode_t mode)
 {
     ensure_parent(name);
     int in = open(source, O_RDONLY | O_CLOEXEC);
@@ -331,23 +484,58 @@ static void copy_elf_fixture(const char *name, const char *source,
     while ((n = read(in, buffer, sizeof(buffer))) > 0)
         write_all(out, buffer, (size_t)n);
     assert(n == 0);
-    write_all(out, markers, strlen(markers));
     assert(fchmod(out, mode) == 0 && close(out) == 0 && close(in) == 0);
 }
 
-static void elf_fixture(const char *name, const char *markers, mode_t mode)
+static void elf_fixture(const char *name, mode_t mode)
 {
-    copy_elf_fixture(name, "/usr/bin/true", markers, mode);
+    copy_elf_fixture(name, "/usr/bin/true", mode);
 }
 
-/* The test executable supplies a mapped ELF fixture with a valid wire.
- * The Registry never executes a candidate to inspect its identity. */
-static const char vscode_wire_fixture[] __attribute__((used)) =
-    "dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\001\010" "10110rr1\0ELECTRON_RUN_AS_NODE";
-
-static void vscode_elf_fixture(const char *name)
+static void codex_fixture(const char *name, mode_t mode)
 {
-    copy_elf_fixture(name, self, "", 0700);
+    elf_fixture(name, mode);
+    char metadata[PATH_MAX];
+    strcpy(metadata, name);
+    strcpy(strrchr(metadata, '/') + 1, "codex-package.json");
+#if defined(__aarch64__)
+    const char target[] = "aarch64-unknown-linux-musl";
+#else
+    const char target[] = "x86_64-unknown-linux-musl";
+#endif
+    char json[160];
+    assert(snprintf(json, sizeof(json),
+                    "{\"version\":\"1.2.3\",\"target\":\"%s\",\"entrypoint\":\"codex\"}", target) > 0);
+    content(metadata, json, 0600);
+}
+
+static void claude_fixture(const char *name)
+{
+    elf_fixture(name, 0700);
+    if (strstr(name, "/claude/versions/"))
+        return;
+    char metadata[PATH_MAX];
+    strcpy(metadata, name);
+    char *leaf = strrchr(metadata, '/');
+    if (leaf - metadata >= 4 && !strncmp(leaf - 4, "/bin", 4)) {
+        leaf -= 4;
+        strcpy(leaf + 1, "package.json");
+        content(metadata, "{\"name\":\"@anthropic-ai/claude-code\",\"version\":\"2.1.7\"}", 0600);
+    } else {
+        strcpy(leaf + 1, "package.json");
+        content(metadata, "{\"name\":\"@anthropic-ai/claude-code\","
+                          "\"bin\":{\"claude\":\"claude\"}}", 0600);
+    }
+}
+
+static void tool_fixture(const char *name)
+{
+    elf_fixture(name, 0700);
+    char directory[PATH_MAX], reference[PATH_MAX];
+    path(directory, sys, "usr/bin");
+    path(reference, directory, strrchr(name, '/') + 1);
+    ensure_parent(reference);
+    assert(link(name, reference) == 0);
 }
 
 static void pe_fixture(const char *name)
@@ -409,6 +597,8 @@ static ArgStateIo *start_fixture(void)
     env("XDG_RUNTIME_DIR", root);
     env("DISPLAY", NULL);
     env("WAYLAND_DISPLAY", NULL);
+    env("BASH_ENV", NULL);
+    env("SHELLOPTS", NULL);
     env("ARG_REGISTRY_TEST_SECRET", "must-not-reach-probe");
     manager_error = 0;
     ArgStateIo *io = NULL;
@@ -474,7 +664,7 @@ static void create_vscode(const char *directory)
 {
     char name[PATH_MAX];
     path(name, directory, "code");
-    vscode_elf_fixture(name);
+    elf_fixture(name, 0700);
     path(name, directory, "resources/app/product.json");
     content(name, vscode_product, 0600);
     path(name, directory, "resources/app/package.json");
@@ -518,7 +708,7 @@ static void create_chrome(const char *directory)
 {
     char name[PATH_MAX];
     path(name, directory, "chrome");
-    elf_fixture(name, "Google Chrome google-chrome", 0700);
+    elf_fixture(name, 0700);
     path(name, directory, "icudtl.dat");
     content(name, "icu", 0600);
     path(name, directory, "resources.pak");
@@ -543,7 +733,7 @@ static void create_npm_codex(void)
 #else
     path(name, home, "npm/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex");
 #endif
-    elf_fixture(name, "CODEX_HOME codex-cli", 0700);
+    elf_fixture(name, 0700);
     char js[PATH_MAX];
     path(js, home, "npm/lib/node_modules/@openai/codex/bin/codex.js");
     content(js, "#!/usr/bin/env node\nimport {spawn} from 'node:child_process';\n"
@@ -558,9 +748,9 @@ static void install_dependencies(void)
 {
     char name[PATH_MAX];
     path(name, first, "xterm");
-    elf_fixture(name, "XTerm xterm", 0700);
+    tool_fixture(name);
     path(name, first, "systemd-run");
-    elf_fixture(name, "org.freedesktop.systemd1 systemd-run", 0700);
+    tool_fixture(name);
 }
 
 static void install_probes(void)
@@ -620,13 +810,13 @@ static void test_discovery(void)
 
     char name[PATH_MAX], other[PATH_MAX], directory[PATH_MAX];
     path(name, first, "codex");
-    elf_fixture(name, "", 0700);
+    elf_fixture(name, 0700);
     path(other, second, "codex");
-    elf_fixture(other, "CODEX_HOME codex-cli", 0700);
+    codex_fixture(other, 0700);
     path(name, home, ".local/bin/codex");
-    elf_fixture(name, "CODEX_HOME codex_core", 0700);
+    codex_fixture(name, 0700);
     path(name, home, ".local/share/claude/versions/2.1.8");
-    elf_fixture(name, "Claude Code CLAUDE_CODE", 0700);
+    claude_fixture(name);
     path(other, home, ".local/bin/claude");
     link_at(other, "../share/claude/versions/2.1.8");
 
@@ -655,7 +845,7 @@ static void test_discovery(void)
     path(other, second, "codex");
     assert(!strcmp(codex->path, other));
     path(name, first, "codex");
-    elf_fixture(name, "CODEX_HOME codex_core", 0700);
+    codex_fixture(name, 0700);
     const ArgRegistryProgram *claude = get(registry, "claude");
     assert(claude->source == ARG_REGISTRY_SOURCE_OFFICIAL &&
            !strcmp(claude->version, "2.1.8"));
@@ -674,7 +864,7 @@ static void test_discovery(void)
     assert(!strcmp(get(registry, "codex")->path, name));
     assert(!strcmp(get(registry, "chrome")->path, chrome_wrapper));
 
-    /* An otherwise plausible package wrapper must derive its actual target. */
+    /* A similarly named wrapper outside the supported installation is not selected. */
     path(directory, first, "chrome-app");
     create_chrome(directory);
     path(other, directory, "google-chrome");
@@ -685,6 +875,24 @@ static void test_discovery(void)
     chrome = get(registry, "chrome");
     assert(candidate(chrome, ARG_REGISTRY_UNVERIFIED_PRODUCT));
     assert(!strcmp(chrome->path, chrome_wrapper));
+
+    char standalone[PATH_MAX];
+    path(standalone, home, ".codex/packages/standalone/current");
+    path(other, standalone, "codex-package.json");
+    content(other, "{\"entrypoint\":\"bin/codex\",\"version\":\"1.2.3\",\"target\":"
+#if defined(__aarch64__)
+                   "\"aarch64-unknown-linux-musl\"}", 0600);
+#else
+                   "\"x86_64-unknown-linux-musl\"}", 0600);
+#endif
+    path(other, standalone, "bin/codex");
+    elf_fixture(other, 0700);
+    path(name, standalone, "bin");
+    env("PATH", name);
+    refresh(registry, io, ARG_OK);
+    const char *verified = NULL;
+    assert(arg_registry_verified_path(registry, "codex", &verified) == ARG_OK &&
+           !strcmp(verified, other));
     arg_registry_destroy(registry);
     arg_state_io_close(io);
     end_fixture();
@@ -767,7 +975,7 @@ static void test_bad_candidates(void)
     assert(snprintf(script, sizeof(script), "#!/bin/sh\nprintf bad > '%s'\n", marker) > 0);
     content(name, script, 0700);
     path(name, second, "codex");
-    elf_fixture(name, "CODEX_HOME codex-cli", 0600);
+    codex_fixture(name, 0600);
     path(name, first, "codex.exe");
     pe_fixture(name);
     path(name, first, "codex.cmd");
@@ -775,7 +983,7 @@ static void test_bad_candidates(void)
     path(name, first, "claude");
     content(name, "not an ELF file", 0700);
     path(name, second, "claude");
-    elf_fixture(name, "Claude Code CLAUDE_CODE", 0700);
+    claude_fixture(name);
     int fd = open(name, O_RDWR);
     assert(fd >= 0);
 #if defined(__aarch64__)
@@ -790,7 +998,7 @@ static void test_bad_candidates(void)
     content(name, "#!/bin/sh\nwslCode.sh Code.exe\n", 0700);
     path(name, second, "code");
     path(other, home, ".vscode-server/bin/id/bin/remote-cli/code");
-    elf_fixture(other, "", 0700);
+    elf_fixture(other, 0700);
     link_at(name, other);
     path(name, first, "google-chrome");
     pe_fixture(name);
@@ -812,6 +1020,30 @@ static void test_bad_candidates(void)
     assert(candidate(code, ARG_REGISTRY_VSCODE_WSL) && candidate(code, ARG_REGISTRY_VSCODE_REMOTE));
     assert(candidate(get(registry, "chrome"), ARG_REGISTRY_WINDOWS_EXE));
     assert(access(marker, F_OK) < 0 && errno == ENOENT);
+
+    path(name, first, "codex");
+    content(name, "unrelated text file", 0700);
+    path(other, second, "codex");
+    refresh(registry, io, ARG_OK);
+    codex = get(registry, "codex");
+    ArgProgramView view;
+    assert(arg_registry_current_view(registry, "codex", &view) == ARG_OK);
+    assert(view.presence == ARG_PROGRAM_PRESENT && view.executable == ARG_CHECK_FAILED);
+    assert(view.issue == ARG_PROGRAM_ISSUE_NO_EXEC_PERMISSION);
+    assert(codex->candidates[0].reason == ARG_REGISTRY_FORMAT &&
+           !strcmp(codex->candidates[0].path, name));
+    assert(candidate(codex, ARG_REGISTRY_FORMAT) && candidate(codex, ARG_REGISTRY_PERMISSION));
+    assert(unlink(other) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "codex", &view) == ARG_OK);
+    assert(view.presence == ARG_PROGRAM_PRESENCE_UNKNOWN &&
+           view.issue == ARG_PROGRAM_ISSUE_UNSUPPORTED_LAUNCHER);
+    codex_fixture(other, 0700);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "codex", &view) == ARG_OK);
+    assert(view.presence == ARG_PROGRAM_PRESENT && view.executable == ARG_CHECK_PASSED);
+    assert(!strcmp(get(registry, "codex")->path, other));
+    assert(candidate(get(registry, "codex"), ARG_REGISTRY_FORMAT));
 
     arg_registry_destroy(registry);
     arg_state_io_close(io);
@@ -904,19 +1136,6 @@ static void test_managed(void)
     refresh(registry, io, ARG_OK);
     assert(get(registry, "vscode")->source == ARG_REGISTRY_SOURCE_MANAGED);
 
-    elf_fixture(name, "", 0700); /* Branded resources alone cannot identify this ELF. */
-    refresh(registry, io, ARG_OK);
-    assert(get(registry, "vscode")->source == ARG_REGISTRY_SOURCE_OFFICIAL);
-    assert(candidate(get(registry, "vscode"), ARG_REGISTRY_UNVERIFIED_PRODUCT));
-    elf_fixture(name, "dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\001\010"
-                      "10110rr1 ELECTRON_RUN_AS_NODE", 0700);
-    int overlay = open(name, O_WRONLY | O_APPEND | O_CLOEXEC);
-    assert(overlay >= 0);
-    write_all(overlay, "", 1);
-    assert(close(overlay) == 0);
-    refresh(registry, io, ARG_OK);
-    assert(get(registry, "vscode")->source == ARG_REGISTRY_SOURCE_OFFICIAL);
-    assert(candidate(get(registry, "vscode"), ARG_REGISTRY_UNVERIFIED_PRODUCT));
     create_vscode(release);
     assert(chmod(name, 0600) == 0);
     refresh(registry, io, ARG_OK);
@@ -925,7 +1144,7 @@ static void test_managed(void)
 
     strcpy(swap_target, name);
     path(swap_from, release, "replacement");
-    vscode_elf_fixture(swap_from);
+    elf_fixture(swap_from, 0700);
     refresh(registry, io, ARG_OK);
     assert(!swap_target[0]);
     code = get(registry, "vscode");
@@ -986,6 +1205,151 @@ static void children_reaped(void)
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
 
+static void test_chrome_wrapper_tools(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char directory[PATH_MAX], wrapper[PATH_MAX], tool[PATH_MAX], source[PATH_MAX];
+    path(directory, sys, "opt/google/chrome");
+    create_chrome(directory);
+    path(wrapper, directory, "google-chrome");
+    refresh(registry, io, ARG_OK);
+    ArgProgramView view;
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.presence == ARG_PROGRAM_PRESENT && view.executable == ARG_CHECK_PASSED &&
+           view.runtime == ARG_CHECK_FAILED && view.issue == ARG_PROGRAM_ISSUE_MISSING_DEPENDENCY);
+    const char *verified = NULL;
+    assert(arg_registry_verified_path(registry, "chrome", &verified) == ARG_OK &&
+           !strcmp(verified, wrapper));
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_UNAVAILABLE && !verified);
+
+    static const char *const commands[] = {"readlink", "dirname", "cat"};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(*commands); ++i) {
+        path(tool, first, commands[i]);
+        path(source, "/usr/bin", commands[i]);
+        link_at(tool, source);
+    }
+    env("XDG_DATA_HOME", "relative-unverifiable");
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_OK &&
+           !strcmp(verified, wrapper)); /* Optional XDG preparation is absent. */
+
+    path(tool, first, "readlink");
+    assert(unlink(tool) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_FAILED);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_UNAVAILABLE);
+    link_at(tool, "/usr/bin/readlink");
+    path(tool, first, "cat");
+    assert(unlink(tool) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_FAILED);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_UNAVAILABLE);
+    link_at(tool, "/usr/bin/cat");
+
+    path(tool, first, "dirname");
+    assert(unlink(tool) == 0);
+    elf_fixture(tool, 0600);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_FAILED);
+
+    path(source, second, "dirname");
+    link_at(source, "/usr/bin/dirname");
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_OK);
+
+    assert(unlink(tool) == 0);
+    link_at(tool, "/usr/bin/true");
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_UNKNOWN);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_UNAVAILABLE);
+    assert(unlink(tool) == 0);
+    content(tool, "#!/bin/sh\nexit 0\n", 0700);
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_UNKNOWN);
+    assert(arg_registry_ready_path(registry, "chrome", &verified) == ARG_UNAVAILABLE);
+    assert(unlink(tool) == 0);
+    env("SHELLOPTS", "braceexpand:errexit:hashall");
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_UNKNOWN);
+    env("SHELLOPTS", NULL);
+    env("BASH_ENV", "/unverified/profile");
+    refresh(registry, io, ARG_OK);
+    assert(arg_registry_current_view(registry, "chrome", &view) == ARG_OK);
+    assert(view.executable == ARG_CHECK_PASSED && view.runtime == ARG_CHECK_UNKNOWN);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
+static void test_vscode_resource_replacement(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char release[PATH_MAX], current[PATH_MAX], managed[PATH_MAX], external[PATH_MAX];
+    char launcher[PATH_MAX], external_elf[PATH_MAX], cli[PATH_MAX], metadata[PATH_MAX];
+    path(release, apps, "vscode/releases/one");
+    path(current, apps, "vscode/current");
+    path(managed, release, "code");
+    create_vscode(release);
+    link_at(current, "releases/one");
+    unsigned before = fd_count();
+    refresh(registry, io, ARG_OK);
+    const char *ready = NULL;
+    assert(arg_registry_ready_path(registry, "vscode", &ready) == ARG_OK &&
+           !strcmp(ready, managed));
+
+    path(external, first, "desktop");
+    create_vscode(external);
+    path(launcher, first, "code");
+    path(external_elf, external, "code");
+    link_at(launcher, "desktop/bin/code");
+    path(cli, release, "resources/app/out/cli.js");
+    strcpy(swap_target, cli);
+    *swap_from = '\0';
+    swap_during_manager = true;
+    refresh(registry, io, ARG_OK);
+    assert(!swap_during_manager);
+    const ArgRegistryProgram *program = get(registry, "vscode");
+    assert(program->source == ARG_REGISTRY_SOURCE_PATH &&
+           candidate(program, ARG_REGISTRY_REPLACED) &&
+           candidate(program, ARG_REGISTRY_UNVERIFIED_PRODUCT));
+    assert(arg_registry_ready_path(registry, "vscode", &ready) == ARG_OK &&
+           !strcmp(ready, external_elf));
+
+    assert(unlink(launcher) == 0);
+    content(cli, "/* desktop CLI */", 0600);
+    path(metadata, release, "resources/app/product.json");
+    strcpy(swap_target, metadata);
+    path(swap_from, release, "changed-product.json");
+    content(swap_from, "{\"applicationName\":\"code-oss\"}", 0600);
+    swap_during_manager = true;
+    refresh(registry, io, ARG_OK);
+    assert(!swap_during_manager);
+    program = get(registry, "vscode");
+    assert(!program->path && candidate(program, ARG_REGISTRY_REPLACED) &&
+           candidate(program, ARG_REGISTRY_UNVERIFIED_PRODUCT));
+    assert(arg_registry_ready_path(registry, "vscode", &ready) == ARG_UNAVAILABLE && !ready);
+    assert(fd_count() == before);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
 static void test_runtime(void)
 {
     ArgStateIo *io = start_fixture();
@@ -997,7 +1361,7 @@ static void test_runtime(void)
     path(name, first, "code");
     link_at(name, "desktop/bin/code");
     path(claude, home, "npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude");
-    elf_fixture(claude, "Claude Code CLAUDE_CODE", 0700);
+    claude_fixture(claude);
     path(name, home, "npm/lib/node_modules/@anthropic-ai/claude-code/package.json");
     content(name, "{\"name\":\"@anthropic-ai/claude-code\",\"version\":\"2.1.7\"}", 0600);
     path(name, first, "claude");
@@ -1045,7 +1409,7 @@ static void test_runtime(void)
     assert(xterm->presence == ARG_PROGRAM_PRESENT && xterm->state == ARG_CHECK_PASSED);
 
     path(name, first, "node");
-    elf_fixture(name, "libnode.so.109 _ZN4node5Start", 0700);
+    tool_fixture(name);
     env("DISPLAY", "pass");
     env("WAYLAND_DISPLAY", "reject");
     refresh(registry, io, ARG_OK);
@@ -1053,7 +1417,8 @@ static void test_runtime(void)
     assert(get(registry, "claude")->view.runtime == ARG_CHECK_PASSED);
     assert(get(registry, "vscode")->view.runtime == ARG_CHECK_PASSED);
     path(name, first, "node");
-    elf_fixture(name, "", 0700);
+    assert(unlink(name) == 0);
+    elf_fixture(name, 0700);
     refresh(registry, io, ARG_OK);
     assert(dependency(registry, "codex", ARG_REGISTRY_NODE) == ARG_CHECK_UNKNOWN);
     assert(get(registry, "claude")->view.runtime == ARG_CHECK_PASSED);
@@ -1132,6 +1497,816 @@ static void *collect_worker(void *arg)
     Work *work = arg;
     work->result = arg_registry_collect(work->scan, work->io);
     return NULL;
+}
+
+static void begin_with_cwd_pin(ArgRegistry *registry, ArgRegistryScan **scan, unsigned pins)
+{
+    owner_cwd_pins = 0;
+    check_owner_io = true;
+    assert(arg_registry_begin(registry, scan) == ARG_OK);
+    check_owner_io = false;
+    assert(owner_cwd_pins == pins);
+}
+
+static void publish_without_lookup(ArgRegistry *registry, ArgRegistryScan **scan,
+                                   ArgResult expected)
+{
+    owner_cwd_pins = 0;
+    check_owner_io = true;
+    assert(arg_registry_publish(registry, scan) == expected);
+    check_owner_io = false;
+    assert(!*scan && owner_cwd_pins == 0);
+}
+
+static void install_path_chrome(char wrapper[PATH_MAX])
+{
+    char directory[PATH_MAX], name[PATH_MAX], source[PATH_MAX];
+    path(directory, sys, "opt/google/chrome");
+    create_chrome(directory);
+    path(wrapper, directory, "google-chrome");
+    path(name, first, "google-chrome-stable");
+    link_at(name, wrapper);
+    const char *const tools[] = {"readlink", "dirname", "cat"};
+    for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); ++i) {
+        path(name, first, tools[i]);
+        path(source, "/usr/bin", tools[i]);
+        link_at(name, source);
+    }
+}
+
+static void assert_candidate_at(const ArgRegistryProgram *program, const char *name,
+                                ArgRegistryReason reason)
+{
+    for (size_t i = 0; i < program->candidate_count; ++i)
+        if (!strcmp(program->candidates[i].path, name)) {
+            assert(program->candidates[i].source == ARG_REGISTRY_SOURCE_PATH);
+            assert(program->candidates[i].reason == reason);
+            return;
+        }
+    assert(false && "expected PATH candidate diagnostic");
+}
+
+static void assert_chrome_path(ArgRegistry *registry, const char *wrapper, ArgRegistrySource source)
+{
+    const char *verified = NULL;
+    assert(arg_registry_verified_path(registry, "chrome", &verified) == ARG_OK);
+    assert(verified[0] == '/' && !strcmp(verified, wrapper));
+    assert(get(registry, "chrome")->source == source);
+}
+
+static void test_relative_path_rejections(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    int saved = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(saved >= 0 && chdir(second) == 0);
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char wrapper[PATH_MAX], locked[PATH_MAX], entry[PATH_MAX], good[PATH_MAX];
+    char search[2 * PATH_MAX + 16];
+    install_path_chrome(wrapper);
+    path(good, first, "google-chrome-stable");
+    path(locked, second, "locked");
+    assert(mkdir(locked, 0000) == 0 && chmod(locked, 0000) == 0);
+    struct stat info;
+    assert(fstatat(AT_FDCWD, "locked/google-chrome-stable", &info, 0) < 0 && errno == EACCES);
+    path(entry, locked, "google-chrome-stable");
+    const char *const locked_paths[] = {"locked", locked};
+    for (size_t i = 0; i < sizeof(locked_paths) / sizeof(*locked_paths); ++i) {
+        assert(snprintf(search, sizeof(search), "%s:%s", locked_paths[i], first) > 0);
+        env("PATH", search);
+        refresh(registry, io, ARG_OK);
+        assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+        const ArgRegistryProgram *chrome = get(registry, "chrome");
+        assert_candidate_at(chrome, entry, ARG_REGISTRY_PERMISSION);
+        assert_candidate_at(chrome, good, ARG_REGISTRY_REASON_NONE);
+        const char *ready = NULL;
+        assert(arg_registry_ready_path(registry, "chrome", &ready) == ARG_OK &&
+               !strcmp(ready, wrapper));
+    }
+    env("PATH", "locked");
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_OFFICIAL);
+    assert_candidate_at(get(registry, "chrome"), entry, ARG_REGISTRY_PERMISSION);
+    assert(chmod(locked, 0700) == 0);
+
+    char not_dir[PATH_MAX], rel_dir[PATH_MAX], codex[PATH_MAX], bad_codex[PATH_MAX];
+    path(not_dir, second, "not-dir");
+    content(not_dir, "not a directory", 0600);
+    path(rel_dir, second, "tools");
+    mkdirs(rel_dir);
+    assert(snprintf(search, sizeof(search), "missing:not-dir:tools:%s", first) > 0);
+    env("PATH", search);
+    path(entry, rel_dir, "google-chrome-stable");
+    path(not_dir, second, "not-dir/google-chrome-stable");
+    assert(mkdir(entry, 0700) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert_candidate_at(get(registry, "chrome"), not_dir, ARG_REGISTRY_FILE_TYPE);
+    assert_candidate_at(get(registry, "chrome"), entry, ARG_REGISTRY_FILE_TYPE);
+    assert(rmdir(entry) == 0);
+    link_at(entry, "missing-target");
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert_candidate_at(get(registry, "chrome"), entry, ARG_REGISTRY_BROKEN_LINK);
+    assert(unlink(entry) == 0);
+    link_at(entry, wrapper);
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert_candidate_at(get(registry, "chrome"), entry, ARG_REGISTRY_REASON_NONE);
+    const ArgRegistryProgram *selected = get(registry, "chrome");
+    assert(!strcmp(selected->candidates[selected->candidate_count - 1].path, entry));
+    assert(unlink(entry) == 0);
+    content(entry, "not an executable format", 0700);
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert_candidate_at(get(registry, "chrome"), entry, ARG_REGISTRY_FORMAT);
+
+    path(bad_codex, rel_dir, "codex");
+    path(codex, first, "codex");
+    content(bad_codex, "not an executable format", 0700);
+    codex_fixture(codex, 0600);
+    assert(snprintf(search, sizeof(search), "tools:%s", first) > 0);
+    env("PATH", search);
+    refresh(registry, io, ARG_OK);
+    assert_candidate_at(get(registry, "codex"), bad_codex, ARG_REGISTRY_FORMAT);
+    assert_candidate_at(get(registry, "codex"), codex, ARG_REGISTRY_PERMISSION);
+    ArgProgramView view;
+    assert(arg_registry_current_view(registry, "codex", &view) == ARG_OK &&
+           view.presence == ARG_PROGRAM_PRESENT && view.issue == ARG_PROGRAM_ISSUE_NO_EXEC_PERMISSION);
+    assert(chmod(codex, 0700) == 0);
+    refresh(registry, io, ARG_OK);
+    const char *verified = NULL;
+    assert(arg_registry_verified_path(registry, "codex", &verified) == ARG_OK &&
+           !strcmp(verified, codex));
+    assert(fchdir(saved) == 0 && close(saved) == 0);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
+static void assert_ready_path(ArgRegistry *registry, const char *id, const char *expected)
+{
+    const char *verified = NULL, *ready = NULL;
+    assert(arg_registry_verified_path(registry, id, &verified) == ARG_OK &&
+           !strcmp(verified, expected));
+    assert(arg_registry_ready_path(registry, id, &ready) == ARG_OK && !strcmp(ready, expected));
+}
+
+static void assert_inspection_blocked(ArgRegistry *registry, const char *id)
+{
+    const char *value = "sentinel";
+    const ArgRegistryProgram *program = get(registry, id);
+    assert(program->view.executable == ARG_CHECK_UNKNOWN &&
+           program->reason == ARG_REGISTRY_INSPECTION_FAILED);
+    assert(arg_registry_verified_path(registry, id, &value) == ARG_UNAVAILABLE && !value);
+    assert(arg_registry_ready_path(registry, id, &value) == ARG_UNAVAILABLE && !value);
+}
+
+static void test_file_identity_checks(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    int saved = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(saved >= 0);
+    create_npm_codex();
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char native[PATH_MAX], npm[PATH_MAX], npm_link[PATH_MAX], node[PATH_MAX], claude[PATH_MAX];
+    path(native, first, "codex");
+    path(npm, home, "npm/lib/node_modules/@openai/codex/bin/codex.js");
+    path(npm_link, second, "codex");
+    path(node, first, "node");
+    path(claude, first, "claude");
+    codex_fixture(native, 0700);
+    tool_fixture(node);
+    claude_fixture(claude);
+    unsigned before = fd_count();
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", native);
+    struct stat original, current;
+    assert(stat(native, &original) == 0);
+
+    /* Fail the second fstat on this inode, after obtaining the initial stamp. */
+    inject_stat(native, NULL, 1, EIO, 1, false);
+    refresh(registry, io, ARG_OK);
+    assert(stat_fault.seen == 2);
+    finish_stat_fault(1);
+    assert(stat(native, &current) == 0 && original.st_dev == current.st_dev &&
+           original.st_ino == current.st_ino);
+    assert_inspection_blocked(registry, "codex");
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_INSPECTION_FAILED);
+    assert(!candidate(get(registry, "codex"), ARG_REGISTRY_REPLACED));
+    assert_ready_path(registry, "claude", claude);
+
+    inject_stat(native, NULL, 1, EIO, 4, false);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        refresh(registry, io, ARG_OK);
+        assert_inspection_blocked(registry, "codex");
+        assert_ready_path(registry, "claude", claude);
+    }
+    finish_stat_fault(2);
+    inject_stat(native, NULL, 1, EINTR, 1, false);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_ready_path(registry, "codex", native);
+    inject_stat(native, NULL, 1, ENOMEM, 1, false);
+    refresh(registry, io, ARG_FAILED);
+    finish_stat_fault(1);
+    assert(arg_registry_status(registry).reason == ARG_REGISTRY_RESOURCES);
+    const char *ready = NULL;
+    assert(arg_registry_ready_path(registry, "claude", &ready) == ARG_UNAVAILABLE && !ready);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", native);
+
+    /* This error is on the runtime-final executable recheck. A retry or a
+     * fallthrough to the npm candidate would incorrectly publish Ready. */
+    inject_stat(native, NULL, 0, EIO, 1, true);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_INSPECTION_FAILED);
+    assert_ready_path(registry, "claude", claude);
+
+    assert(chdir(first) == 0);
+    char search[3 * PATH_MAX + 16];
+    char encountered[PATH_MAX];
+    path(encountered, first, "./codex");
+    assert(snprintf(search, sizeof(search), ".:%s:%s", second, first) > 0);
+    env("PATH", search);
+    inject_stat(native, NULL, 1, EIO, 1, false);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_candidate_at(get(registry, "codex"), encountered, ARG_REGISTRY_INSPECTION_FAILED);
+    inject_stat(first, "./codex", 0, EIO, 1, true);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_candidate_at(get(registry, "codex"), encountered, ARG_REGISTRY_INSPECTION_FAILED);
+    assert_ready_path(registry, "claude", claude);
+    assert(fchdir(saved) == 0);
+    assert(snprintf(search, sizeof(search), "%s:%s", first, second) > 0);
+    env("PATH", search);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", native);
+
+    path(swap_from, first, "replacement");
+    codex_fixture(swap_from, 0700);
+    strcpy(swap_target, native);
+    refresh(registry, io, ARG_OK);
+    assert(!swap_target[0] && stat(native, &current) == 0 && current.st_ino != original.st_ino);
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_REPLACED);
+    assert_ready_path(registry, "codex", npm);
+    assert(unlink(npm_link) == 0);
+    const ino_t previous = current.st_ino;
+    content(swap_from, "now an invalid executable", 0700);
+    strcpy(swap_target, native);
+    refresh(registry, io, ARG_OK);
+    assert(!swap_target[0] && stat(native, &current) == 0 && current.st_ino != previous);
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_REPLACED);
+    assert(arg_registry_verified_path(registry, "codex", &ready) == ARG_UNAVAILABLE && !ready);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_UNAVAILABLE && !ready);
+    assert_ready_path(registry, "claude", claude);
+    assert(fd_count() == before && close(saved) == 0);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
+static void test_elf_reads(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    int saved = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(saved >= 0);
+    create_npm_codex();
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char native[PATH_MAX], npm[PATH_MAX], node[PATH_MAX], claude[PATH_MAX];
+    char absolute[3 * PATH_MAX + 16], mixed[2 * PATH_MAX + 16];
+    path(native, first, "lead/codex");
+    path(npm, home, "npm/lib/node_modules/@openai/codex/bin/codex.js");
+    path(node, first, "node");
+    path(claude, first, "claude");
+    codex_fixture(native, 0700);
+    tool_fixture(node);
+    claude_fixture(claude);
+    assert(snprintf(absolute, sizeof(absolute), "%s/lead:%s:%s", first, second, first) > 0);
+    assert(snprintf(mixed, sizeof(mixed), "lead:%s:%s", second, first) > 0);
+    int image = open(native, O_RDONLY | O_CLOEXEC);
+    Elf64_Ehdr header;
+    Elf64_Phdr segment;
+    assert(image >= 0 && __real_pread(image, &header, sizeof(header), 0) == sizeof(header));
+    assert(__real_pread(image, &segment, sizeof(segment), header.e_phoff) == sizeof(segment));
+    size_t interpreter_size = 0;
+    off_t interpreter_offset = 0;
+    for (unsigned i = 0; i < header.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        off_t offset = header.e_phoff + i * sizeof(ph);
+        assert(__real_pread(image, &ph, sizeof(ph), offset) == sizeof(ph));
+        if (ph.p_type == PT_INTERP) {
+            interpreter_size = ph.p_filesz;
+            interpreter_offset = ph.p_offset;
+        }
+    }
+    assert(interpreter_size > 1 && close(image) == 0);
+    unsigned before = fd_count();
+    env("PATH", absolute);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", native);
+
+    /* A named candidate is blocked identically with an absolute or relative PATH. */
+    assert(chdir(first) == 0);
+    const char *const paths[] = {absolute, mixed};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+        env("PATH", paths[i]);
+        inject_read(native, 0, sizeof(header), READ_ERRNO, EIO, 1);
+        refresh(registry, io, ARG_OK);
+        finish_read_fault(1);
+        assert_inspection_blocked(registry, "codex");
+        assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_INSPECTION_FAILED);
+        assert_ready_path(registry, "claude", claude);
+        inject_read(native, header.e_phoff, sizeof(segment), READ_ERRNO, EIO, 1);
+        refresh(registry, io, ARG_OK);
+        finish_read_fault(1);
+        assert_inspection_blocked(registry, "codex");
+    }
+    inject_read(native, 0, sizeof(header), READ_ERRNO, EINTR, 2);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(2);
+    assert_ready_path(registry, "codex", native);
+    inject_read(native, header.e_phoff, sizeof(segment), READ_PARTIAL, 0, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_ready_path(registry, "codex", native);
+    assert(chmod(native, 0100) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_inspection_blocked(registry, "codex");
+    assert(chmod(native, 0700) == 0);
+    inject_read(native, 0, sizeof(header), READ_TRUNCATE, 0, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_INSPECTION_FAILED);
+    const char *ready = NULL;
+    assert_ready_path(registry, "claude", claude);
+    codex_fixture(native, 0700);
+
+    enum { DEPTH = 47 };
+    char component[101];
+    memset(component, 'e', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+    int chain[DEPTH + 1];
+    chain[0] = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(chain[0] >= 0);
+    for (unsigned i = 0; i < DEPTH; ++i) {
+        assert(mkdirat(chain[i], component, 0700) == 0);
+        chain[i + 1] = openat(chain[i], component, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        assert(chain[i + 1] >= 0);
+    }
+    int deep = chain[DEPTH];
+    assert(mkdirat(deep, "lead", 0700) == 0);
+    assert(linkat(AT_FDCWD, native, deep, "lead/codex", 0) == 0 && fchdir(deep) == 0);
+    char *long_cwd = __real_getcwd(NULL, 0);
+    assert(long_cwd && strlen(long_cwd) > PATH_MAX);
+    free(long_cwd);
+    env("PATH", mixed);
+    refresh(registry, io, ARG_OK);
+    assert_inspection_blocked(registry, "codex");
+    assert_ready_path(registry, "claude", claude);
+
+    const struct {
+        off_t offset;
+        size_t size;
+        ReadFault action;
+        int error;
+        unsigned count;
+    } faults[] = {
+        {0, sizeof(header), READ_ERRNO, EIO, 1},
+        {header.e_phoff, sizeof(segment), READ_ERRNO, EIO, 1},
+        {interpreter_offset, interpreter_size, READ_ERRNO, EIO, 1},
+        {0, sizeof(header), READ_ERRNO, EIO, 4},
+        {0, sizeof(header), READ_EOF, 0, 1},
+        {0, sizeof(header), READ_TRUNCATE, 0, 1},
+    };
+    for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); ++i) {
+        unsigned open_before = fd_count();
+        inject_read(native, faults[i].offset, faults[i].size, faults[i].action,
+                    faults[i].error, faults[i].count);
+        refresh(registry, io, ARG_OK);
+        assert_inspection_blocked(registry, "codex");
+        assert_ready_path(registry, "claude", claude);
+        if (faults[i].count > 1) {
+            refresh(registry, io, ARG_OK);
+            assert_inspection_blocked(registry, "codex");
+            assert_ready_path(registry, "claude", claude);
+        }
+        finish_read_fault(faults[i].count > 1 ? 2 : 1);
+        children_reaped();
+        assert(fd_count() == open_before);
+    }
+    codex_fixture(native, 0700);
+    refresh(registry, io, ARG_OK);
+    assert_inspection_blocked(registry, "codex");
+
+    inject_read(native, 0, sizeof(header), READ_ERRNO, ENOMEM, 1);
+    refresh(registry, io, ARG_FAILED);
+    finish_read_fault(1);
+    assert(arg_registry_status(registry).reason == ARG_REGISTRY_RESOURCES);
+    assert(arg_registry_ready_path(registry, "claude", &ready) == ARG_UNAVAILABLE && !ready);
+    refresh(registry, io, ARG_OK);
+    assert_inspection_blocked(registry, "codex");
+    assert_ready_path(registry, "claude", claude);
+
+    /* Stable malformed magic, a truncated ELF and an invalid loader-table header
+     * each allow the later verified npm installation. */
+    content(native, "not an ELF image", 0700);
+    inject_stat(native, NULL, 0, EIO, 1, false);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_ready_path(registry, "claude", claude);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", npm);
+    codex_fixture(native, 0700);
+    assert(truncate(native, EI_NIDENT) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", npm);
+    codex_fixture(native, 0700);
+    uint16_t bad_entry_size = 0;
+    image = open(native, O_WRONLY | O_CLOEXEC);
+    assert(image >= 0 && pwrite(image, &bad_entry_size, sizeof(bad_entry_size),
+                               offsetof(Elf64_Ehdr, e_phentsize)) == sizeof(bad_entry_size) &&
+           close(image) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", npm);
+    assert(unlinkat(deep, "lead/codex", 0) == 0 && unlinkat(deep, "lead", AT_REMOVEDIR) == 0);
+    assert(fchdir(saved) == 0);
+    for (unsigned i = DEPTH; i > 0; --i)
+        assert(close(chain[i]) == 0 && unlinkat(chain[i - 1], component, AT_REMOVEDIR) == 0);
+    assert(close(chain[0]) == 0);
+    env("PATH", absolute);
+    refresh(registry, io, ARG_OK);
+    assert_candidate_at(get(registry, "codex"), native, ARG_REGISTRY_FORMAT);
+    assert_ready_path(registry, "codex", npm);
+    codex_fixture(native, 0700);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "codex", native);
+    assert(fd_count() == before);
+    assert(close(saved) == 0);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
+static void test_required_evidence_reads(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    unsigned before = fd_count();
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    char chrome[PATH_MAX], payload[PATH_MAX], release[PATH_MAX], name[PATH_MAX];
+    char code[PATH_MAX], cli[PATH_MAX], product[PATH_MAX], package[PATH_MAX];
+    install_path_chrome(chrome);
+    path(payload, sys, "opt/google/chrome/chrome");
+    path(release, apps, "vscode/one");
+    create_vscode(release);
+    path(name, apps, "vscode/current");
+    link_at(name, "one");
+    path(code, release, "code");
+    path(cli, release, "resources/app/out/cli.js");
+    path(product, release, "resources/app/product.json");
+    path(package, release, "resources/app/package.json");
+    path(name, second, "desktop");
+    create_vscode(name);
+    path(name, second, "code");
+    link_at(name, "desktop/bin/code");
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "vscode", code);
+    assert_ready_path(registry, "chrome", chrome);
+    const char *const stamps[] = {product, cli};
+    for (size_t i = 0; i < sizeof(stamps) / sizeof(*stamps); ++i) {
+        inject_stat(stamps[i], NULL, 0, EIO, 1, true);
+        refresh(registry, io, ARG_OK);
+        finish_stat_fault(1);
+        assert_inspection_blocked(registry, "vscode");
+        const ArgRegistryProgram *vscode = get(registry, "vscode");
+        assert(vscode->candidate_count == 1 &&
+               vscode->candidates[0].source == ARG_REGISTRY_SOURCE_MANAGED &&
+               vscode->candidates[0].reason == ARG_REGISTRY_INSPECTION_FAILED);
+        assert_ready_path(registry, "chrome", chrome);
+    }
+    inject_stat(release, "code", 0, EIO, 1, false);
+    refresh(registry, io, ARG_OK);
+    finish_stat_fault(1);
+    assert_inspection_blocked(registry, "vscode");
+    assert_ready_path(registry, "chrome", chrome);
+    inject_stat(apps, NULL, 0, EIO, 1, true);
+    refresh(registry, io, ARG_FAILED);
+    finish_stat_fault(1);
+    assert(arg_registry_status(registry).reason == ARG_REGISTRY_ROOT_FAILED);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "vscode", code);
+    assert_ready_path(registry, "chrome", chrome);
+
+    struct stat info;
+    assert(stat(chrome, &info) == 0 && info.st_size > EI_NIDENT);
+    inject_read(chrome, 0, info.st_size, READ_ERRNO, EIO, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_inspection_blocked(registry, "chrome");
+    assert_ready_path(registry, "vscode", code);
+    assert(stat(payload, &info) == 0 && info.st_size > (off_t)sizeof(Elf64_Ehdr));
+    inject_read(payload, 0, sizeof(Elf64_Ehdr), READ_ERRNO, EIO, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_inspection_blocked(registry, "chrome");
+
+    inject_read(product, 0, 0, READ_ERRNO, EIO, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_inspection_blocked(registry, "vscode");
+    assert_ready_path(registry, "chrome", chrome);
+    assert(chmod(cli, 0000) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_inspection_blocked(registry, "vscode");
+    assert(chmod(cli, 0600) == 0);
+    inject_read(package, 0, 0, READ_ERRNO, EIO, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_ready_path(registry, "vscode", code);
+    assert(!get(registry, "vscode")->version);
+    refresh(registry, io, ARG_OK);
+    assert_ready_path(registry, "vscode", code);
+    assert(!strcmp(get(registry, "vscode")->version, "1.148.0"));
+
+    create_npm_codex();
+    path(name, home, "npm/lib/node_modules/@openai/codex/package.json");
+    inject_read(name, 0, 0, READ_ERRNO, EIO, 1);
+    refresh(registry, io, ARG_OK);
+    finish_read_fault(1);
+    assert_inspection_blocked(registry, "codex");
+    assert_ready_path(registry, "vscode", code);
+    assert(fd_count() == before);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
+}
+
+static void test_cwd_snapshot(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    int saved = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(saved >= 0);
+    unsigned before = fd_count();
+    char absolute[PATH_MAX], relative[PATH_MAX], deleted[PATH_MAX], claude[PATH_MAX];
+    path(absolute, first, "codex");
+    path(relative, first, "tools/codex");
+    path(deleted, root, "deleted");
+    path(claude, first, "claude");
+    codex_fixture(absolute, 0700);
+    codex_fixture(relative, 0700);
+    claude_fixture(claude);
+    install_dependencies();
+    install_probes();
+    env("DISPLAY", "pass");
+    ArgRegistryScan *scan = NULL;
+    begin_with_cwd_pin(registry, &scan, 0);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(!strcmp(get(registry, "codex")->path, absolute));
+
+    assert(mkdir(deleted, 0700) == 0 && chdir(deleted) == 0 && rmdir(deleted) == 0);
+    begin_with_cwd_pin(registry, &scan, 0);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(!strcmp(get(registry, "codex")->path, absolute));
+
+    assert(fchdir(saved) == 0);
+
+    /* Create a cwd whose absolute spelling exceeds the kernel syscall limit. */
+    enum { DEPTH = 44 };
+    char component[101];
+    memset(component, 'd', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+    int chain[DEPTH + 1];
+    chain[0] = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(chain[0] >= 0);
+    for (unsigned i = 0; i < DEPTH; ++i) {
+        assert(mkdirat(chain[i], component, 0700) == 0);
+        chain[i + 1] = openat(chain[i], component, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        assert(chain[i + 1] >= 0);
+    }
+    assert(fchdir(chain[DEPTH]) == 0);
+    char *long_cwd = __real_getcwd(NULL, 0);
+    assert(long_cwd && strlen(long_cwd) > PATH_MAX);
+    free(long_cwd);
+    begin_with_cwd_pin(registry, &scan, 0);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(!strcmp(get(registry, "codex")->path, absolute));
+
+    char search_path[2 * PATH_MAX + 16];
+    const char *ready = NULL;
+    assert(snprintf(search_path, sizeof(search_path), "%s:tools:", first) > 0);
+    env("PATH", search_path);
+    begin_with_cwd_pin(registry, &scan, 1);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_OK &&
+           !strcmp(ready, absolute));
+    assert(mkdirat(chain[DEPTH], "tools", 0700) == 0);
+    assert(snprintf(search_path, sizeof(search_path), "tools::%s", first) > 0);
+    env("PATH", search_path);
+    begin_with_cwd_pin(registry, &scan, 1);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_OK &&
+           !strcmp(ready, absolute));
+    char wrapper[PATH_MAX], bad_format[PATH_MAX], non_exec[PATH_MAX];
+    install_path_chrome(wrapper);
+    path(bad_format, root, "bad-format");
+    path(non_exec, root, "non-executable");
+    content(bad_format, "not an executable format", 0700);
+    elf_fixture(non_exec, 0600);
+    const char chrome_entry[] = "tools/google-chrome-stable";
+    int deep = chain[DEPTH];
+    assert(mkdirat(deep, chrome_entry, 0700) == 0);
+    /* The tool lookup must be able to skip these relative entries too. */
+    assert(mkdirat(deep, "tools/dirname", 0700) == 0);
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert(arg_registry_ready_path(registry, "chrome", &ready) == ARG_OK);
+    assert(unlinkat(deep, chrome_entry, AT_REMOVEDIR) == 0);
+    assert(unlinkat(deep, "tools/dirname", AT_REMOVEDIR) == 0);
+    assert(symlinkat("does-not-exist", deep, chrome_entry) == 0);
+    assert(symlinkat("does-not-exist", deep, "tools/dirname") == 0);
+    refresh(registry, io, ARG_OK);
+    assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+    assert(arg_registry_ready_path(registry, "chrome", &ready) == ARG_OK);
+    assert(unlinkat(deep, chrome_entry, 0) == 0);
+    assert(unlinkat(deep, "tools/dirname", 0) == 0);
+    const char *const bad_files[] = {bad_format, non_exec};
+    for (size_t i = 0; i < sizeof(bad_files) / sizeof(*bad_files); ++i) {
+        assert(linkat(AT_FDCWD, bad_files[i], deep, chrome_entry, 0) == 0);
+        refresh(registry, io, ARG_OK);
+        assert_chrome_path(registry, wrapper, ARG_REGISTRY_SOURCE_PATH);
+        assert(arg_registry_ready_path(registry, "chrome", &ready) == ARG_OK);
+        assert(unlinkat(deep, chrome_entry, 0) == 0);
+    }
+    assert(symlinkat(wrapper, deep, chrome_entry) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(get(registry, "chrome")->view.executable == ARG_CHECK_UNKNOWN);
+    assert(arg_registry_verified_path(registry, "chrome", &ready) == ARG_UNAVAILABLE);
+    assert(arg_registry_ready_path(registry, "claude", &ready) == ARG_OK);
+    assert(unlinkat(deep, chrome_entry, 0) == 0);
+    assert(chmod(non_exec, 0100) == 0);
+    assert(linkat(AT_FDCWD, non_exec, deep, chrome_entry, 0) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(get(registry, "chrome")->view.executable == ARG_CHECK_UNKNOWN);
+    assert(arg_registry_verified_path(registry, "chrome", &ready) == ARG_UNAVAILABLE);
+    assert(arg_registry_ready_path(registry, "claude", &ready) == ARG_OK);
+    assert(unlinkat(deep, chrome_entry, 0) == 0);
+    const char *const relative_entries[] = {"tools/codex", "codex"};
+    for (size_t i = 0; i < sizeof(relative_entries) / sizeof(*relative_entries); ++i) {
+        assert(linkat(AT_FDCWD, absolute, chain[DEPTH], relative_entries[i], 0) == 0);
+        begin_with_cwd_pin(registry, &scan, 1);
+        assert(arg_registry_collect(scan, io) == ARG_OK);
+        publish_without_lookup(registry, &scan, ARG_OK);
+        const ArgRegistryProgram *program = get(registry, "codex");
+        assert(program->view.presence == ARG_PROGRAM_PRESENCE_UNKNOWN &&
+               program->view.executable == ARG_CHECK_UNKNOWN &&
+               program->reason == ARG_REGISTRY_INSPECTION_FAILED);
+        assert(arg_registry_verified_path(registry, "codex", &ready) == ARG_UNAVAILABLE);
+        assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_UNAVAILABLE);
+        assert(arg_registry_ready_path(registry, "claude", &ready) == ARG_OK &&
+               !strcmp(ready, claude));
+        assert(unlinkat(chain[DEPTH], relative_entries[i], 0) == 0);
+    }
+    assert(unlinkat(chain[DEPTH], "tools", AT_REMOVEDIR) == 0);
+    assert(fchdir(saved) == 0);
+    for (unsigned i = DEPTH; i > 0; --i) {
+        assert(close(chain[i]) == 0 && unlinkat(chain[i - 1], component, AT_REMOVEDIR) == 0);
+    }
+    assert(close(chain[0]) == 0);
+
+    static const char *const search[] = {"tools::", ":tools"};
+    const char *expected[] = {relative, absolute};
+    for (size_t i = 0; i < sizeof(search) / sizeof(*search); ++i) {
+        assert(chdir(first) == 0);
+        env("PATH", search[i]);
+        begin_with_cwd_pin(registry, &scan, 1);
+        assert(fd_count() == before + 1);
+        assert(chdir(second) == 0);
+        env("PATH", second);
+        Work work = {scan, io, ARG_FAILED};
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, collect_worker, &work) == 0);
+        assert(pthread_join(thread, NULL) == 0 && work.result == ARG_OK);
+        publish_without_lookup(registry, &scan, ARG_OK);
+        assert(!strcmp(get(registry, "codex")->path, expected[i]) && fd_count() == before);
+    }
+
+    char renamed[PATH_MAX], renamed_codex[PATH_MAX];
+    path(renamed, root, "renamed");
+    assert(mkdir(deleted, 0700) == 0 && chdir(deleted) == 0);
+    path(renamed_codex, deleted, "codex");
+    codex_fixture(renamed_codex, 0700);
+    env("PATH", ".");
+    begin_with_cwd_pin(registry, &scan, 1);
+    assert(fchdir(saved) == 0 && rename(deleted, renamed) == 0);
+    assert(mkdir(deleted, 0700) == 0);
+    codex_fixture(renamed_codex, 0700);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    char metadata[PATH_MAX];
+    path(metadata, deleted, "codex-package.json");
+    assert(unlink(metadata) == 0);
+    assert(unlink(renamed_codex) == 0 && rmdir(deleted) == 0);
+    path(renamed_codex, renamed, "codex");
+    assert(!strcmp(get(registry, "codex")->path, renamed_codex));
+    assert(fd_count() == before);
+
+    assert(snprintf(search_path, sizeof(search_path), ".:%s", first) > 0);
+    env("PATH", search_path);
+    assert(mkdir(deleted, 0700) == 0 && chdir(deleted) == 0);
+    begin_with_cwd_pin(registry, &scan, 1);
+    assert(fchdir(saved) == 0 && rmdir(deleted) == 0);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_OK &&
+           !strcmp(ready, absolute));
+    assert(fd_count() == before);
+
+    deny_cwd_pin = true;
+    assert(snprintf(search_path, sizeof(search_path), "%s:.", first) > 0);
+    env("PATH", search_path);
+    begin_with_cwd_pin(registry, &scan, 1);
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_OK &&
+           !strcmp(ready, absolute));
+    assert(snprintf(search_path, sizeof(search_path), ".:%s", first) > 0);
+    env("PATH", search_path);
+    begin_with_cwd_pin(registry, &scan, 1);
+    deny_cwd_pin = false;
+    assert(arg_registry_collect(scan, io) == ARG_OK);
+    publish_without_lookup(registry, &scan, ARG_OK);
+    assert(get(registry, "codex")->view.executable == ARG_CHECK_UNKNOWN);
+    assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_UNAVAILABLE);
+    assert(fd_count() == before);
+
+    for (unsigned i = 0; i < 16; ++i) {
+        begin_with_cwd_pin(registry, &scan, 1);
+        assert(arg_registry_cancel(registry, arg_registry_status(registry).attempt) == ARG_OK);
+        assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_UNAVAILABLE);
+        if (i % 2)
+            assert(arg_registry_collect(scan, io) == ARG_OK);
+        publish_without_lookup(registry, &scan, ARG_UNAVAILABLE);
+        children_reaped();
+        assert(fd_count() == before);
+    }
+    begin_with_cwd_pin(registry, &scan, 1);
+    publish_without_lookup(registry, &scan, ARG_FAILED);
+    assert(fd_count() == before);
+
+    struct rlimit fd_limit, saved_limit;
+    assert(getrlimit(RLIMIT_NOFILE, &saved_limit) == 0);
+    fd_limit = saved_limit;
+    fd_limit.rlim_cur = 3;
+    assert(setrlimit(RLIMIT_NOFILE, &fd_limit) == 0);
+    assert(arg_registry_begin(registry, &scan) == ARG_FAILED && !scan);
+    assert(arg_registry_status(registry).reason == ARG_REGISTRY_RESOURCES);
+    assert(setrlimit(RLIMIT_NOFILE, &saved_limit) == 0 && fd_count() == before);
+
+    uint64_t generation = arg_registry_status(registry).generation;
+    for (unsigned i = 0; i < 16; ++i) {
+        begin_with_cwd_pin(registry, &scan, 1);
+        assert(arg_registry_collect(scan, io) == ARG_OK);
+        publish_without_lookup(registry, &scan, ARG_OK);
+        ArgRegistryStatus status = arg_registry_status(registry);
+        assert(status.generation > generation && status.generation == status.attempt);
+        generation = status.generation;
+        assert(arg_registry_ready_path(registry, "codex", &ready) == ARG_OK);
+        children_reaped();
+        assert(fd_count() == before);
+    }
+    assert(close(saved) == 0);
+    arg_registry_destroy(registry);
+    arg_state_io_close(io);
+    children_reaped();
+    end_fixture();
 }
 
 static void test_publication(void)
@@ -1287,11 +2462,14 @@ static int scan_host(void)
     for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); ++i) {
         const ArgRegistryProgram *program = get(registry, ids[i]);
         const ArgProgramView *view = &program->view;
-        printf("%s presence=%s executable=%s runtime=%s version=%s reason=%s\n",
+        const char *ready = NULL;
+        ArgResult ready_result = arg_registry_ready_path(registry, view->id, &ready);
+        printf("%s presence=%s executable=%s runtime=%s ready=%s version=%s reason=%s\n",
                view->id,
                view->presence == ARG_PROGRAM_PRESENT ? "Present" :
                view->presence == ARG_PROGRAM_ABSENT ? "Absent" : "Unknown",
                check_text(view->executable), check_text(view->runtime),
+               ready_result == ARG_OK && ready ? "yes" : "no",
                program->version ? program->version : "unconfirmed", view->detail);
         printf("  selected-source=%d path=%s target=%s\n", program->source,
                program->path ? program->path : "(none)",
@@ -1333,7 +2511,14 @@ int main(int argc, char **argv)
     test_vscode_product_metadata();
     test_bad_candidates();
     test_managed();
+    test_chrome_wrapper_tools();
+    test_vscode_resource_replacement();
     test_runtime();
+    test_relative_path_rejections();
+    test_cwd_snapshot();
+    test_file_identity_checks();
+    test_elf_reads();
+    test_required_evidence_reads();
     test_publication();
     puts("Application Registry tests passed");
     return 0;

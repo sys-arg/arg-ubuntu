@@ -65,6 +65,7 @@ static const ProgramSpec catalog[] = {
 };
 
 static const char managed_entry[] = "vscode/current/code";
+static const char *const chrome_tools[] = {"readlink", "dirname", "cat"};
 
 enum { ENV_PATH, ENV_HOME, ENV_DISPLAY, ENV_XAUTHORITY, ENV_WAYLAND, ENV_RUNTIME,
        ENV_COUNT };
@@ -87,7 +88,8 @@ struct ArgRegistryScan {
     const ArgRegistry *owner;
     uint64_t attempt;
     char *environment[ENV_COUNT];
-    char *cwd;
+    int cwd_fd;
+    bool chrome_shell_override;
     RegistryData *data;
     ArgRegistryReason failure;
     bool collected;
@@ -113,12 +115,21 @@ typedef struct {
 } ElfInfo;
 
 typedef struct {
+    char *name;
+    struct stat stat;
+} FileStamp;
+
+typedef struct {
     char *path;
     char *target;
     char *version;
     char *payload_name;
+    char *relative_name;
     struct stat entry_stat;
     struct stat target_stat;
+    FileStamp vscode_product;
+    FileStamp vscode_cli;
+    bool chrome_wrapper;
     bool node;
     ArgCheckState interpreter;
 } Selection;
@@ -163,6 +174,17 @@ static void note_resource(Discovery *discovery, int error)
 {
     if (resource_error(error))
         discovery->scan->failure = ARG_REGISTRY_RESOURCES;
+}
+
+static ArgRegistryReason inspection_error(Discovery *discovery, int error)
+{
+    note_resource(discovery, error);
+    return ARG_REGISTRY_INSPECTION_FAILED;
+}
+
+static bool inspection_incomplete(ArgRegistryReason reason)
+{
+    return reason == ARG_REGISTRY_INSPECTION_FAILED || reason == ARG_REGISTRY_REPLACED;
 }
 
 static char *copy_string(Discovery *discovery, const char *value)
@@ -229,11 +251,73 @@ static ArgRegistryReason path_error(Discovery *discovery, int error)
     case EACCES:
     case EPERM: return ARG_REGISTRY_PERMISSION;
     case EXDEV: return ARG_REGISTRY_OUTSIDE_ROOT;
-    case EALREADY: return ARG_REGISTRY_MANAGED_ALIAS;
     case ELOOP: return ARG_REGISTRY_LINK_LOOP;
     case ENOTDIR: return ARG_REGISTRY_FILE_TYPE;
     default: return ARG_REGISTRY_INSPECTION_FAILED;
     }
+}
+
+static int open_retry(const char *name, int flags)
+{
+    int fd;
+    do {
+        fd = open(name, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int openat_retry(int directory, const char *name, int flags)
+{
+    int fd;
+    do {
+        fd = openat(directory, name, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int fstat_retry(int fd, struct stat *info)
+{
+    int result;
+    do {
+        result = fstat(fd, info);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static int fstatat_retry(int directory, const char *name, struct stat *info, int flags)
+{
+    int result;
+    do {
+        result = fstatat(directory, name, info, flags);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static ssize_t readlinkat_retry(int directory, const char *name, char *buf, size_t size)
+{
+    ssize_t length;
+    do {
+        length = readlinkat(directory, name, buf, size);
+    } while (length < 0 && errno == EINTR);
+    return length;
+}
+
+static int access_at(int directory, const char *name)
+{
+    int result;
+    do {
+        result = faccessat(directory, name, X_OK, AT_EACCESS);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static int access_fd(int fd)
+{
+    int result;
+    do {
+        result = (int)syscall(SYS_faccessat2, fd, "", X_OK, AT_EACCESS | AT_EMPTY_PATH);
+    } while (result < 0 && errno == EINTR);
+    return result;
 }
 
 static int open_beneath(int directory, const char *path, unsigned flags)
@@ -242,7 +326,11 @@ static int open_beneath(int directory, const char *path, unsigned flags)
         .flags = flags | O_CLOEXEC,
         .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
     };
-    return (int)syscall(SYS_openat2, directory, path, &how, sizeof(how));
+    int fd;
+    do {
+        fd = (int)syscall(SYS_openat2, directory, path, &how, sizeof(how));
+    } while (fd < 0 && errno == EINTR);
+    return fd;
 }
 
 static void close_file(File *file)
@@ -259,54 +347,58 @@ static void fd_path(int fd, char name[32])
     snprintf(name, 32, "/proc/self/fd/%d", fd);
 }
 
-static bool fd_matches(int fd, const struct stat *expected)
+static ArgRegistryReason fd_compare(Discovery *discovery, int fd, const struct stat *expected)
 {
     struct stat current;
-    return fstat(fd, &current) == 0 && same_file(expected, &current);
+    if (fstat_retry(fd, &current) < 0)
+        return inspection_error(discovery, errno);
+    return same_file(expected, &current) ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_REPLACED;
 }
 
 /* Pin each component, including each symlink before reading it. A PATH alias
  * must not enter the managed tree and then follow an invalid link out of it.
  */
-static int open_external_desktop(const Discovery *discovery, const char *name)
+static int open_external_desktop(Discovery *discovery, const char *name, ArgRegistryReason *out)
 {
     char pending[PATH_MAX];
     if (strlen(name) >= sizeof(pending)) {
-        errno = ENAMETOOLONG;
+        *out = ARG_REGISTRY_INSPECTION_FAILED;
         return -1;
     }
     strcpy(pending, name);
-    int directory = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
-    if (directory < 0)
+    int directory = open_retry("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) {
+        *out = inspection_error(discovery, errno);
         return -1;
+    }
 
     unsigned links = 0;
-    int failure = ENOENT;
+    ArgRegistryReason failure = ARG_REGISTRY_NOT_FOUND;
     char *tail = pending;
     for (char *part; (part = strsep(&tail, "/")) != NULL;) {
         if (!*part)
             continue;
-        int fd = openat(directory, part, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int fd = openat_retry(directory, part, O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
-            failure = errno;
+            failure = path_error(discovery, errno);
             break;
         }
         struct stat info;
-        int error = 0;
-        if (fstat(fd, &info) < 0) {
-            error = errno;
+        ArgRegistryReason reason = ARG_REGISTRY_REASON_NONE;
+        if (fstat_retry(fd, &info) < 0) {
+            reason = inspection_error(discovery, errno);
         } else if (same_directory(&info, &discovery->root_stat)) {
-            error = EALREADY;
+            reason = ARG_REGISTRY_MANAGED_ALIAS;
         } else if (S_ISLNK(info.st_mode)) {
             char link[PATH_MAX];
-            ssize_t length = ++links <= 40 ? readlinkat(fd, "", link, sizeof(link)) : -1;
+            ssize_t length = ++links <= 40 ? readlinkat_retry(fd, "", link, sizeof(link)) : -1;
             if (links > 40) {
-                error = ELOOP;
+                reason = ARG_REGISTRY_LINK_LOOP;
             } else if (length < 0) {
-                error = errno;
+                reason = inspection_error(discovery, errno);
             } else if (length == 0 || length == (ssize_t)sizeof(link) ||
                        (tail && (size_t)length + 1 + strlen(tail) >= sizeof(pending))) {
-                error = ENAMETOOLONG;
+                reason = ARG_REGISTRY_INSPECTION_FAILED;
             } else {
                 if (tail)
                     memmove(pending + length + 1, tail, strlen(tail) + 1);
@@ -314,9 +406,9 @@ static int open_external_desktop(const Discovery *discovery, const char *name)
                 pending[length] = tail ? '/' : '\0';
                 tail = pending;
                 if (*pending == '/') {
-                    int top = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    int top = open_retry("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
                     if (top < 0) {
-                        error = errno;
+                        reason = inspection_error(discovery, errno);
                     } else {
                         close(directory);
                         directory = top;
@@ -325,50 +417,85 @@ static int open_external_desktop(const Discovery *discovery, const char *name)
             }
         } else if (!tail) {
             close(directory);
+            *out = ARG_REGISTRY_REASON_NONE;
             return fd;
         } else if (!S_ISDIR(info.st_mode)) {
-            error = ENOTDIR;
+            reason = ARG_REGISTRY_FILE_TYPE;
         } else {
             close(directory);
             directory = fd;
             continue;
         }
         close(fd);
-        if (error) {
-            failure = error;
+        if (reason) {
+            failure = reason;
             break;
         }
     }
     close(directory);
-    errno = failure;
+    *out = failure;
     return -1;
 }
 
-static int open_location(Discovery *discovery, const char *name, bool managed)
+static int open_location(Discovery *discovery, const char *name, bool managed,
+                          ArgRegistryReason *reason)
 {
-    if (!managed)
-        return discovery->external_desktop ? open_external_desktop(discovery, name) :
-                                             open(name, O_PATH | O_CLOEXEC);
-
-    size_t length = strlen(discovery->root_path);
-    if (strncmp(name, discovery->root_path, length) || name[length] != '/') {
-        errno = EXDEV;
-        return -1;
+    int fd;
+    if (!managed) {
+        if (discovery->external_desktop)
+            return open_external_desktop(discovery, name, reason);
+        fd = open_retry(name, O_PATH | O_CLOEXEC);
+    } else {
+        size_t length = strlen(discovery->root_path);
+        if (strncmp(name, discovery->root_path, length) || name[length] != '/') {
+            *reason = ARG_REGISTRY_OUTSIDE_ROOT;
+            return -1;
+        }
+        fd = open_beneath(discovery->root_fd, name + length + 1, O_PATH);
     }
-    return open_beneath(discovery->root_fd, name + length + 1, O_PATH);
+
+    *reason = fd < 0 ? path_error(discovery, errno) : ARG_REGISTRY_REASON_NONE;
+    return fd;
 }
 
-static bool path_matches(Discovery *discovery, const char *name, bool managed,
-                         const struct stat *expected)
+static ArgRegistryReason recheck_failure(ArgRegistryReason reason)
 {
-    int fd = open_location(discovery, name, managed);
-    if (fd < 0) {
-        note_resource(discovery, errno);
-        return false;
+    switch (reason) {
+    case ARG_REGISTRY_REASON_NONE:
+    case ARG_REGISTRY_INSPECTION_FAILED:
+        return reason;
+    case ARG_REGISTRY_NOT_FOUND:
+    case ARG_REGISTRY_FILE_TYPE:
+    case ARG_REGISTRY_OUTSIDE_ROOT:
+    case ARG_REGISTRY_LINK_LOOP:
+    case ARG_REGISTRY_BROKEN_LINK:
+    case ARG_REGISTRY_MANAGED_ALIAS:
+        /* The old path is observed missing, invalid, or outside its boundary. */
+        return ARG_REGISTRY_REPLACED;
+    default:
+        return ARG_REGISTRY_INSPECTION_FAILED;
     }
-    bool same = fd_matches(fd, expected);
+}
+
+static ArgRegistryReason path_compare(Discovery *discovery, const char *name, bool managed,
+                                       const struct stat *expected)
+{
+    ArgRegistryReason reason;
+    int fd = open_location(discovery, name, managed, &reason);
+    if (fd < 0)
+        return recheck_failure(reason);
+    reason = fd_compare(discovery, fd, expected);
     close(fd);
-    return same;
+    return reason;
+}
+
+static ArgRegistryReason name_compare(Discovery *discovery, int directory, const char *name,
+                                       int flags, const struct stat *expected)
+{
+    struct stat current;
+    if (fstatat_retry(directory, name, &current, flags) < 0)
+        return recheck_failure(path_error(discovery, errno));
+    return same_file(expected, &current) ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_REPLACED;
 }
 
 /* Resolve with O_PATH first so a special file cannot block or run a driver open
@@ -377,103 +504,146 @@ static bool path_matches(Discovery *discovery, const char *name, bool managed,
 static ArgRegistryReason open_file(Discovery *discovery, const char *name,
                                    bool managed, File *out)
 {
-    int fd = open_location(discovery, name, managed);
+    ArgRegistryReason reason;
+    int fd = open_location(discovery, name, managed, &reason);
     if (fd < 0) {
-        int error = errno;
-        if (error == ENOENT && !managed) {
-            int link_fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-            struct stat link;
-            bool dangling = link_fd >= 0 && fstat(link_fd, &link) == 0 &&
-                            S_ISLNK(link.st_mode);
-            if (link_fd >= 0)
-                close(link_fd);
-            else
-                note_resource(discovery, errno);
-            if (dangling)
-                return ARG_REGISTRY_BROKEN_LINK;
+        if (reason != ARG_REGISTRY_NOT_FOUND || managed)
+            return reason;
+        int link_fd = open_retry(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (link_fd < 0) {
+            int error = errno;
+            return error == ENOENT ? ARG_REGISTRY_NOT_FOUND : inspection_error(discovery, error);
         }
-        return path_error(discovery, error);
+        struct stat link;
+        if (fstat_retry(link_fd, &link) < 0)
+            reason = inspection_error(discovery, errno);
+        else
+            reason = S_ISLNK(link.st_mode) ? ARG_REGISTRY_BROKEN_LINK : ARG_REGISTRY_REPLACED;
+        close(link_fd);
+        return reason;
     }
 
-    ArgRegistryReason reason = ARG_REGISTRY_INSPECTION_FAILED;
     struct stat info;
     char pinned[32], resolved[PATH_MAX];
     fd_path(fd, pinned);
-    if (fstat(fd, &info) < 0)
-        reason = path_error(discovery, errno);
-    else if (!S_ISREG(info.st_mode))
+    if (fstat_retry(fd, &info) < 0) {
+        reason = inspection_error(discovery, errno);
+        goto done;
+    }
+    if (!S_ISREG(info.st_mode)) {
         reason = ARG_REGISTRY_FILE_TYPE;
-    else {
-        ssize_t length = readlink(pinned, resolved, sizeof(resolved) - 1);
-        if (length < 0)
-            reason = path_error(discovery, errno);
-        else if (length < (ssize_t)sizeof(resolved) - 1) {
-            resolved[length] = '\0';
-            const char *canonical = resolved;
-            if (!path_matches(discovery, name, managed, &info) ||
-                !path_matches(discovery, canonical, managed, &info)) {
-                reason = ARG_REGISTRY_REPLACED;
-            } else {
-                int read_fd = open(pinned, O_RDONLY | O_CLOEXEC | O_NOCTTY);
-                if (read_fd < 0)
-                    reason = path_error(discovery, errno);
-                else if (!fd_matches(read_fd, &info)) {
-                    close(read_fd);
-                    reason = ARG_REGISTRY_REPLACED;
-                } else {
-                    char *path = copy_string(discovery, canonical);
-                    char *entry = path ? copy_string(discovery, name) : NULL;
-                    if (entry) {
-                        out->path = path;
-                        out->name = entry;
-                        out->fd = read_fd;
-                        out->stat = info;
-                        reason = ARG_REGISTRY_REASON_NONE;
-                    } else {
-                        free(path);
-                        close(read_fd);
-                    }
-                }
-            }
+        goto done;
+    }
+
+    ssize_t length = readlinkat_retry(AT_FDCWD, pinned, resolved, sizeof(resolved) - 1);
+    if (length < 0) {
+        reason = inspection_error(discovery, errno);
+        goto done;
+    }
+    if (length == 0 || length >= (ssize_t)sizeof(resolved) - 1 || resolved[0] != '/') {
+        reason = ARG_REGISTRY_INSPECTION_FAILED;
+        goto done;
+    }
+    resolved[length] = '\0';
+    reason = path_compare(discovery, name, managed, &info);
+    if (!reason)
+        reason = path_compare(discovery, resolved, managed, &info);
+    if (reason)
+        goto done;
+
+    int read_fd = open_retry(pinned, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (read_fd < 0) {
+        int error = errno;
+        reason = inspection_error(discovery, error);
+        if ((error == EACCES || error == EPERM) && access_fd(fd) < 0) {
+            int access_error = errno;
+            if (access_error == EACCES || access_error == EPERM)
+                reason = ARG_REGISTRY_PERMISSION;
+            else
+                note_resource(discovery, access_error);
+        }
+        goto done;
+    }
+
+    reason = fd_compare(discovery, read_fd, &info);
+    if (!reason) {
+        char *path = copy_string(discovery, resolved);
+        char *entry = path ? copy_string(discovery, name) : NULL;
+        if (entry) {
+            *out = (File){.fd = read_fd, .path = path, .name = entry, .stat = info};
+        } else {
+            free(path);
+            reason = ARG_REGISTRY_INSPECTION_FAILED;
         }
     }
+    if (reason)
+        close(read_fd);
+done:
     close(fd);
     return reason;
 }
 
-static ssize_t read_at(int fd, void *buffer, size_t length, off_t offset)
+static ArgRegistryReason file_unchanged(Discovery *discovery, const File *file)
 {
-    ssize_t n;
-    do {
-        n = pread(fd, buffer, length, offset);
-    } while (n < 0 && errno == EINTR);
-    return n;
+    ArgRegistryReason reason = fd_compare(discovery, file->fd, &file->stat);
+    /* We still hold the same inode, but its contents may have changed while
+     * reading. Path replacement elsewhere keeps its existing fallback. */
+    return reason == ARG_REGISTRY_REPLACED ? ARG_REGISTRY_INSPECTION_FAILED : reason;
+}
+
+/* Read the recorded extent. A field outside a stable file is truncated.
+ * EOF inside that extent is inconclusive even when stat still agrees. */
+static ArgRegistryReason file_read(Discovery *discovery, const File *file, void *buffer,
+                                    size_t length, uint64_t offset)
+{
+    unsigned char *bytes = buffer;
+    uint64_t size = file->stat.st_size;
+    if (offset > size || length > size - offset) {
+        ArgRegistryReason reason = file_unchanged(discovery, file);
+        return reason ? reason : ARG_REGISTRY_FORMAT;
+    }
+    for (size_t done = 0; done < length;) {
+        ssize_t n = pread(file->fd, bytes + done, length - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return inspection_error(discovery, errno);
+        if (n == 0) {
+            ArgRegistryReason reason = file_unchanged(discovery, file);
+            return reason ? reason : ARG_REGISTRY_INSPECTION_FAILED;
+        }
+        done += (size_t)n;
+    }
+    return ARG_REGISTRY_REASON_NONE;
 }
 
 static ArgRegistryReason file_class(Discovery *discovery, const File *file,
                                     unsigned char ident[EI_NIDENT])
 {
-    ssize_t n = read_at(file->fd, ident, EI_NIDENT, 0);
-    if (n < 0)
-        return path_error(discovery, errno);
+    size_t n = file->stat.st_size < EI_NIDENT ? (size_t)file->stat.st_size : EI_NIDENT;
+    ArgRegistryReason reason = file_read(discovery, file, ident, n, 0);
+    if (reason)
+        return reason;
     if (n >= 2 && ident[0] == 'M' && ident[1] == 'Z') {
         unsigned char offset[4], signature[4];
-        if (read_at(file->fd, offset, sizeof(offset), 0x3c) == sizeof(offset)) {
-            uint32_t pe = (uint32_t)offset[0] | ((uint32_t)offset[1] << 8) |
-                          ((uint32_t)offset[2] << 16) | ((uint32_t)offset[3] << 24);
-            if (pe >= 64 && read_at(file->fd, signature, sizeof(signature), pe) ==
-                            sizeof(signature) && !memcmp(signature, "PE\0\0", 4))
-                return ARG_REGISTRY_WINDOWS_EXE;
-        }
-        return ARG_REGISTRY_FORMAT;
+        reason = file_read(discovery, file, offset, sizeof(offset), 0x3c);
+        if (reason)
+            return reason;
+        uint32_t pe = (uint32_t)offset[0] | ((uint32_t)offset[1] << 8) |
+                      ((uint32_t)offset[2] << 16) | ((uint32_t)offset[3] << 24);
+        if (pe < 64)
+            return ARG_REGISTRY_FORMAT;
+        reason = file_read(discovery, file, signature, sizeof(signature), pe);
+        if (reason)
+            return reason;
+        return !memcmp(signature, "PE\0\0", 4) ? ARG_REGISTRY_WINDOWS_EXE : ARG_REGISTRY_FORMAT;
     }
     if (n >= SELFMAG && memcmp(ident, ELFMAG, SELFMAG) == 0)
         return ARG_REGISTRY_REASON_NONE;
     return ARG_REGISTRY_FORMAT;
 }
 
-static ArgRegistryReason inspect_elf(Discovery *discovery, const File *file,
-                                     ElfInfo *elf)
+static ArgRegistryReason read_elf(Discovery *discovery, const File *file, ElfInfo *elf)
 {
     unsigned char ident[EI_NIDENT] = {0};
     ArgRegistryReason reason = file_class(discovery, file, ident);
@@ -487,111 +657,139 @@ static ArgRegistryReason inspect_elf(Discovery *discovery, const File *file,
         return ARG_REGISTRY_FORMAT;
 
     Elf64_Ehdr header;
-    if (read_at(file->fd, &header, sizeof(header), 0) != sizeof(header) ||
-        header.e_ehsize != sizeof(header) || header.e_version != EV_CURRENT)
+    reason = file_read(discovery, file, &header, sizeof(header), 0);
+    if (reason)
+        return reason;
+    if (header.e_ehsize != sizeof(header) || header.e_version != EV_CURRENT)
         return ARG_REGISTRY_FORMAT;
     if (HOST_MACHINE == EM_NONE || header.e_machine != HOST_MACHINE)
         return ARG_REGISTRY_ARCHITECTURE;
     uint64_t size = file->stat.st_size;
     if ((header.e_type != ET_EXEC && header.e_type != ET_DYN) ||
         header.e_entry == 0 || header.e_phentsize != sizeof(Elf64_Phdr) ||
-        header.e_phnum == 0 || header.e_phnum > 1024 ||
+        header.e_phnum == 0 || header.e_phnum > 128 ||
         header.e_phoff < sizeof(header) || header.e_phoff > size ||
         (uint64_t)header.e_phnum * sizeof(Elf64_Phdr) > size - header.e_phoff)
         return ARG_REGISTRY_FORMAT;
 
-    bool entry_executable = false;
     for (unsigned i = 0; i < header.e_phnum; ++i) {
         Elf64_Phdr segment;
-        off_t offset = (off_t)(header.e_phoff + i * sizeof(segment));
-        if (read_at(file->fd, &segment, sizeof(segment), offset) != sizeof(segment) ||
-            segment.p_offset > size || segment.p_filesz > size - segment.p_offset)
+        uint64_t offset = header.e_phoff + i * sizeof(segment);
+        reason = file_read(discovery, file, &segment, sizeof(segment), offset);
+        if (reason)
+            return reason;
+        if (segment.p_type != PT_INTERP)
+            continue;
+        /* Read only the loader name needed for the runtime check. */
+        if (segment.p_filesz < 2 || segment.p_filesz > sizeof(elf->interpreter))
             return ARG_REGISTRY_FORMAT;
-        if (segment.p_type == PT_LOAD && (segment.p_flags & PF_X) &&
-            segment.p_memsz >= segment.p_filesz && header.e_entry >= segment.p_vaddr &&
-            header.e_entry - segment.p_vaddr < segment.p_filesz)
-            entry_executable = true;
-        if (segment.p_type == PT_INTERP) {
-            if (elf->interpreter[0] || segment.p_filesz < 2 ||
-                segment.p_filesz > sizeof(elf->interpreter) ||
-                read_at(file->fd, elf->interpreter, segment.p_filesz,
-                        segment.p_offset) != (ssize_t)segment.p_filesz ||
-                elf->interpreter[0] != '/' ||
-                memchr(elf->interpreter, '\0', segment.p_filesz) !=
-                elf->interpreter + segment.p_filesz - 1)
-                return ARG_REGISTRY_FORMAT;
-        }
+        reason = file_read(discovery, file, elf->interpreter, segment.p_filesz,
+                           segment.p_offset);
+        if (reason)
+            return reason;
+        return elf->interpreter[0] == '/' &&
+               memchr(elf->interpreter, '\0', segment.p_filesz) ==
+                   elf->interpreter + segment.p_filesz - 1 ?
+               ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_FORMAT;
     }
-    return entry_executable ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_FORMAT;
+    return ARG_REGISTRY_REASON_NONE;
+}
+
+static ArgRegistryReason inspect_elf(Discovery *discovery, const File *file, ElfInfo *elf)
+{
+    ArgRegistryReason reason = read_elf(discovery, file, elf);
+    if (reason == ARG_REGISTRY_INSPECTION_FAILED)
+        return reason;
+    ArgRegistryReason current = file_unchanged(discovery, file);
+    return current ? current : reason;
 }
 
 static ArgRegistryReason executable_access(Discovery *discovery, const File *file)
 {
-    if (syscall(SYS_faccessat2, file->fd, "", X_OK, AT_EACCESS | AT_EMPTY_PATH) < 0)
-        return path_error(discovery, errno);
+    if (access_fd(file->fd) < 0) {
+        int error = errno;
+        return error == EACCES || error == EPERM ? ARG_REGISTRY_PERMISSION :
+                                                  inspection_error(discovery, error);
+    }
     return ARG_REGISTRY_REASON_NONE;
 }
 
-static char *read_bounded(Discovery *discovery, const File *file, off_t limit)
+static char *read_bounded(Discovery *discovery, const File *file, off_t limit,
+                           ArgRegistryReason *result)
 {
+    ArgRegistryReason reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+    char *text = NULL;
     if (file->stat.st_size < 0 || file->stat.st_size > limit)
-        return NULL;
+        goto done;
     size_t size = (size_t)file->stat.st_size;
-    char *text = malloc(size + 1);
+    text = malloc(size + 1);
     if (!text) {
         discovery->scan->failure = ARG_REGISTRY_RESOURCES;
-        return NULL;
+        reason = ARG_REGISTRY_INSPECTION_FAILED;
+        goto done;
     }
-    size_t offset = 0;
-    while (offset < size) {
-        ssize_t n = read_at(file->fd, text + offset, size - offset, (off_t)offset);
-        if (n <= 0) {
-            if (n < 0)
-                note_resource(discovery, errno);
-            free(text);
-            return NULL;
-        }
-        offset += (size_t)n;
-    }
-    if (memchr(text, '\0', size) || !fd_matches(file->fd, &file->stat)) {
+    reason = file_read(discovery, file, text, size, 0);
+    if (!reason)
+        reason = file_unchanged(discovery, file);
+    if (!reason && memchr(text, '\0', size))
+        reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+    text[size] = '\0';
+done:
+    if (result)
+        *result = reason;
+    if (reason) {
         free(text);
         return NULL;
     }
-    text[size] = '\0';
     return text;
 }
 
-static char *read_text(Discovery *discovery, const File *file)
+static char *read_text(Discovery *discovery, const File *file, ArgRegistryReason *result)
 {
-    return read_bounded(discovery, file, TEXT_LIMIT);
+    return read_bounded(discovery, file, TEXT_LIMIT, result);
 }
 
-static struct json_object *read_json(Discovery *discovery, const char *directory,
-                                    const char *name, bool managed)
+static struct json_object *read_json_file(Discovery *discovery, const File *file,
+                                          ArgRegistryReason *result)
 {
-    char *path = join_path(discovery, directory, name);
-    File file = {.fd = -1};
-    char *text = NULL;
-    if (path && !open_file(discovery, path, managed, &file))
-        text = read_text(discovery, &file);
+    ArgRegistryReason reason;
+    char *text = read_text(discovery, file, &reason);
     struct json_object *object = NULL;
     if (text) {
         struct json_tokener *tokener = json_tokener_new();
-        if (!tokener)
+        if (!tokener) {
             discovery->scan->failure = ARG_REGISTRY_RESOURCES;
-        else {
+            reason = ARG_REGISTRY_INSPECTION_FAILED;
+        } else {
             json_tokener_set_flags(tokener, JSON_TOKENER_STRICT);
             object = json_tokener_parse_ex(tokener, text, strlen(text) + 1);
             if (json_tokener_get_error(tokener) != json_tokener_success) {
                 json_object_put(object);
                 object = NULL;
             }
+            if (!object)
+                reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
             json_tokener_free(tokener);
         }
     }
     free(text);
+    if (result)
+        *result = reason;
+    return object;
+}
+
+static struct json_object *read_json(Discovery *discovery, const char *directory,
+                                    const char *name, bool managed, ArgRegistryReason *result)
+{
+    char *path = join_path(discovery, directory, name);
+    File file = {.fd = -1};
+    ArgRegistryReason reason = path ? open_file(discovery, path, managed, &file) :
+                                     ARG_REGISTRY_INSPECTION_FAILED;
+    struct json_object *object = !reason ? read_json_file(discovery, &file, &reason) : NULL;
     close_file(&file);
     free(path);
+    if (result)
+        *result = reason;
     return object;
 }
 
@@ -632,113 +830,25 @@ static char *version_prefix(Discovery *discovery, const char *version, char term
     return copy;
 }
 
-static bool has_file(Discovery *discovery, const char *directory,
-                     const char *name, bool managed)
+static ArgRegistryReason evidence_failure(ArgRegistryReason reason)
+{
+    if (reason == ARG_REGISTRY_PERMISSION || reason == ARG_REGISTRY_INSPECTION_FAILED)
+        return ARG_REGISTRY_INSPECTION_FAILED;
+    return reason == ARG_REGISTRY_REPLACED ? reason : ARG_REGISTRY_UNVERIFIED_PRODUCT;
+}
+
+static ArgRegistryReason require_file(Discovery *discovery, const char *directory,
+                                       const char *name)
 {
     char *path = join_path(discovery, directory, name);
     File file = {.fd = -1};
-    bool found = path && !open_file(discovery, path, managed, &file) &&
-                 file.stat.st_size > 0;
+    ArgRegistryReason reason = path ? open_file(discovery, path, false, &file) :
+                                     ARG_REGISTRY_INSPECTION_FAILED;
+    if (reason || file.stat.st_size <= 0)
+        reason = evidence_failure(reason);
     close_file(&file);
     free(path);
-    return found;
-}
-
-/* Look for independent product strings without mapping or executing the inode.
- * Keep overlap between chunks and bound work on unexpected very large files.
- */
-static bool binary_identity(Discovery *discovery, const File *file,
-                            const char *first, const char *second)
-{
-    enum { CHUNK = 32768, OVERLAP = 64, LIMIT = 256 * 1024 * 1024 };
-    unsigned char data[CHUNK + OVERLAP];
-    size_t overlap = 0;
-    bool seen_first = false, seen_second = false;
-    for (off_t offset = 0; offset < file->stat.st_size && offset < LIMIT;) {
-        ssize_t n = read_at(file->fd, data + overlap, CHUNK, offset);
-        if (n <= 0) {
-            if (n < 0)
-                note_resource(discovery, errno);
-            break;
-        }
-        size_t length = overlap + (size_t)n;
-        seen_first |= memmem(data, length, first, strlen(first)) != NULL;
-        seen_second |= memmem(data, length, second, strlen(second)) != NULL;
-        if (seen_first && seen_second)
-            return true;
-        overlap = length < OVERLAP ? length : OVERLAP;
-        memmove(data, data + length - overlap, overlap);
-        offset += n;
-    }
-    return false;
-}
-
-/* Electron's fuse wire is part of the mapped image. Require its schema and
- * runtime marker there so an unrelated ELF with appended text is rejected. */
-static bool vscode_desktop_binary(Discovery *discovery, const File *file)
-{
-    static const char sentinel[] = "dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
-    static const char runtime[] = "ELECTRON_RUN_AS_NODE";
-    enum { CHUNK = 32768, OVERLAP = 512, LIMIT = 512 * 1024 * 1024 };
-    Elf64_Ehdr header;
-    if (read_at(file->fd, &header, sizeof(header), 0) != sizeof(header) ||
-        header.e_phnum > 1024)
-        return false;
-    bool fuse = false, node = false;
-    size_t budget = LIMIT;
-    for (unsigned i = 0; i < header.e_phnum && budget; ++i) {
-        Elf64_Phdr segment;
-        uint64_t size = (uint64_t)file->stat.st_size;
-        uint64_t offset = header.e_phoff + i * sizeof(segment);
-        if (offset > size || size - offset < sizeof(segment) ||
-            read_at(file->fd, &segment, sizeof(segment), (off_t)offset) != sizeof(segment) ||
-            segment.p_offset > size || segment.p_filesz > size - segment.p_offset)
-            return false;
-        if (segment.p_type != PT_LOAD || !(segment.p_flags & PF_R))
-            continue;
-        unsigned char bytes[CHUNK + OVERLAP];
-        size_t overlap = 0;
-        for (uint64_t pos = 0; pos < segment.p_filesz && budget;) {
-            uint64_t left = segment.p_filesz - pos;
-            size_t length = left < CHUNK ? (size_t)left : CHUNK;
-            if (length > budget)
-                length = budget;
-            ssize_t count = read_at(file->fd, bytes + overlap, length,
-                                    (off_t)(segment.p_offset + pos));
-            if (count <= 0) {
-                if (count < 0)
-                    note_resource(discovery, errno);
-                return false;
-            }
-            length = (size_t)count + overlap;
-            node |= memmem(bytes, length, runtime, sizeof(runtime)) != NULL;
-            for (size_t at = 0; !fuse && at < length;) {
-                const unsigned char *match =
-                    memmem(bytes + at, length - at, sentinel, sizeof(sentinel) - 1);
-                if (!match)
-                    break;
-                at = (size_t)(match - bytes) + sizeof(sentinel) - 1;
-                if (length - at < 2)
-                    break;
-                unsigned count_fuses = bytes[at + 1];
-                if (bytes[at] != 1 || !count_fuses || length - at - 2 < count_fuses)
-                    continue;
-                fuse = true;
-                for (unsigned n = 0; n < count_fuses; ++n) {
-                    unsigned char state = bytes[at + 2 + n];
-                    if (state != '0' && state != '1' && state != 'r')
-                        fuse = false;
-                }
-            }
-            if (fuse && node)
-                return true;
-            pos += (size_t)count;
-            budget -= (size_t)count;
-            overlap = length < OVERLAP ? length : OVERLAP;
-            memmove(bytes, bytes + length - overlap, overlap);
-        }
-    }
-    return false;
+    return reason;
 }
 
 static ArgCheckState interpreter_state(Discovery *discovery, const ElfInfo *elf)
@@ -754,8 +864,7 @@ static ArgCheckState interpreter_state(Discovery *discovery, const ElfInfo *elf)
             reason = executable_access(discovery, &loader);
     }
     close_file(&loader);
-    return reason == ARG_REGISTRY_INSPECTION_FAILED ||
-           reason == ARG_REGISTRY_REPLACED ? ARG_CHECK_UNKNOWN :
+    return inspection_incomplete(reason) ? ARG_CHECK_UNKNOWN :
            reason ? ARG_CHECK_FAILED : ARG_CHECK_PASSED;
 }
 
@@ -769,8 +878,7 @@ static ArgCheckState fixed_shell(Discovery *discovery, const char *path)
     if (!reason)
         reason = executable_access(discovery, &shell);
     ArgCheckState state = !reason ? interpreter_state(discovery, &elf) :
-                          reason == ARG_REGISTRY_INSPECTION_FAILED ||
-                          reason == ARG_REGISTRY_REPLACED ? ARG_CHECK_UNKNOWN :
+                          inspection_incomplete(reason) ? ARG_CHECK_UNKNOWN :
                                                            ARG_CHECK_FAILED;
     close_file(&shell);
     return state;
@@ -795,24 +903,12 @@ static bool node_shebang(const char *text)
     return text && strncmp(text, shebang, sizeof(shebang) - 1) == 0;
 }
 
-static bool codex_identity(Discovery *discovery, const File *file)
-{
-    return binary_identity(discovery, file, "CODEX_HOME", "codex-cli") ||
-           binary_identity(discovery, file, "CODEX_HOME", "codex_core");
-}
-
-static bool claude_identity(Discovery *discovery, const File *file)
-{
-    return binary_identity(discovery, file, "Claude Code", "CLAUDE_CODE") ||
-           binary_identity(discovery, file, "Claude Code", "@anthropic-ai/claude-code");
-}
-
 static char *chrome_version(Discovery *discovery, const char *target)
 {
     File file = {.fd = -1};
     if (open_file(discovery, "/var/lib/dpkg/info/google-chrome-stable.list", false, &file))
         return NULL;
-    char *entries = read_text(discovery, &file);
+    char *entries = read_text(discovery, &file, NULL);
     close_file(&file);
     bool listed = false;
     if (entries) {
@@ -826,7 +922,7 @@ static char *chrome_version(Discovery *discovery, const char *target)
     free(entries);
     if (!listed || open_file(discovery, "/var/lib/dpkg/status", false, &file))
         return NULL;
-    char *status = read_bounded(discovery, &file, 16 * 1024 * 1024);
+    char *status = read_bounded(discovery, &file, 16 * 1024 * 1024, NULL);
     close_file(&file);
     char *version = NULL;
     for (char *cursor = status, *line; (line = strsep(&cursor, "\n")) != NULL;) {
@@ -848,49 +944,55 @@ static char *chrome_version(Discovery *discovery, const char *target)
     return version;
 }
 
-static char *native_agent_version(Discovery *discovery, int index, const File *file)
+static ArgRegistryReason native_agent(Discovery *discovery, int index, const File *file,
+                                      char **version)
 {
-    if (index == CLAUDE) {
-        if (strstr(file->path, "/claude/versions/"))
-            return version_prefix(discovery, base_name(file->path), '\0');
-        if (strstr(file->path, "/node_modules/")) {
-            char *bin = parent_path(discovery, file->path);
-            char *root = bin && !strcmp(base_name(bin), "bin") ?
-                         parent_path(discovery, bin) : bin;
-            struct json_object *package = root ?
-                read_json(discovery, root, "package.json", false) : NULL;
-            const char *name = json_string(package, "name");
-            char *version = name && (strcmp(name, "@anthropic-ai/claude-code") == 0 ||
-                                     strstr(name, "@anthropic-ai/claude-code-linux-") == name) ?
-                            version_prefix(discovery, json_string(package, "version"), '\0') : NULL;
-            json_object_put(package);
-            if (root != bin)
-                free(root);
-            free(bin);
-            return version;
-        }
-    } else if (strstr(file->path, "/packages/standalone/releases/")) {
-        char *bin = parent_path(discovery, file->path);
-        char *root = bin && !strcmp(base_name(bin), "bin") ?
-                     parent_path(discovery, bin) : bin;
-        struct json_object *package = root ?
-            read_json(discovery, root, "codex-package.json", false) : NULL;
-        char *version = version_prefix(discovery, json_string(package, "version"), '\0');
-        if (!version && root && ends_with(base_name(root), "-" CODEX_TRIPLE)) {
-            char *release = copy_string(discovery, base_name(root));
-            if (release) {
-                release[strlen(release) - sizeof(CODEX_TRIPLE)] = '\0';
-                version = version_prefix(discovery, release, '\0');
-                free(release);
-            }
-        }
-        json_object_put(package);
-        if (root != bin)
-            free(root);
-        free(bin);
-        return version;
+    const char *home = discovery->scan->environment[ENV_HOME];
+    if (index == CLAUDE && home && *home == '/') {
+        char *versions = join_path(discovery, home, ".local/share/claude/versions/");
+        if (!versions)
+            return ARG_REGISTRY_INSPECTION_FAILED;
+        bool in_versions = strstr(file->path, versions) == file->path &&
+                           !strchr(file->path + strlen(versions), '/');
+        free(versions);
+        if (in_versions && (*version = version_prefix(discovery, base_name(file->path), '\0')))
+            return ARG_REGISTRY_REASON_NONE;
     }
-    return NULL;
+    if (strcmp(base_name(file->path), catalog[index].id))
+        return ARG_REGISTRY_UNVERIFIED_PRODUCT;
+
+    char *directory = parent_path(discovery, file->path);
+    if (!directory)
+        return ARG_REGISTRY_INSPECTION_FAILED;
+    bool in_bin = !strcmp(base_name(directory), "bin");
+    char *package = in_bin ? parent_path(discovery, directory) : directory;
+    ArgRegistryReason reason = ARG_REGISTRY_INSPECTION_FAILED;
+    struct json_object *metadata = package ?
+        read_json(discovery, package, index == CODEX ? "codex-package.json" : "package.json",
+                  false, &reason) : NULL;
+    bool identified = false;
+    if (index == CODEX) {
+        identified = json_equals(metadata, "target", CODEX_TRIPLE) &&
+                     json_equals(metadata, "entrypoint", in_bin ? "bin/codex" : "codex");
+    } else {
+        struct json_object *bin = NULL;
+        bool npm_layout = package && in_bin &&
+                          ends_with(package, "/node_modules/@anthropic-ai/claude-code");
+        bool native_package = package && in_bin &&
+            ends_with(package, "/node_modules/@anthropic-ai/claude-code-linux-" NPM_ARCH) &&
+            json_equals(metadata, "name", "@anthropic-ai/claude-code-linux-" NPM_ARCH);
+        identified = native_package ||
+            (json_equals(metadata, "name", "@anthropic-ai/claude-code") &&
+             (npm_layout || (json_object_object_get_ex(metadata, "bin", &bin) &&
+              json_equals(bin, "claude", in_bin ? "bin/claude" : "claude"))));
+    }
+    if (identified)
+        *version = version_prefix(discovery, json_string(metadata, "version"), '\0');
+    json_object_put(metadata);
+    if (package != directory)
+        free(package);
+    free(directory);
+    return identified ? ARG_REGISTRY_REASON_NONE : evidence_failure(reason);
 }
 
 static ArgRegistryReason open_relative(Discovery *discovery, const char *dir,
@@ -904,8 +1006,19 @@ static ArgRegistryReason open_relative(Discovery *discovery, const char *dir,
     return reason;
 }
 
+static ArgRegistryReason open_codex_payload(Discovery *discovery, const char *package,
+                                           File *payload)
+{
+    ArgRegistryReason reason = open_relative(discovery, package,
+                                            "vendor/" CODEX_TRIPLE "/bin/codex", false, payload);
+    if (reason == ARG_REGISTRY_NOT_FOUND)
+        reason = open_relative(discovery, package,
+                               "vendor/" CODEX_TRIPLE "/codex/codex", false, payload);
+    return reason;
+}
+
 static ArgRegistryReason npm_codex_target(Discovery *discovery, const char *package,
-                                           const char *script, File *payload)
+                                           File *payload)
 {
     static const char platform_package[] = "@openai/codex-linux-" NPM_ARCH;
     char *directory = copy_string(discovery, package);
@@ -917,34 +1030,34 @@ static ArgRegistryReason npm_codex_target(Discovery *discovery, const char *pack
                 "node_modules/@openai/codex-linux-" NPM_ARCH);
             if (!platform)
                 break;
-            struct json_object *metadata = read_json(discovery, platform, "package.json", false);
+            ArgRegistryReason metadata_reason;
+            struct json_object *metadata =
+                read_json(discovery, platform, "package.json", false, &metadata_reason);
+            ArgRegistryReason evidence = evidence_failure(metadata_reason);
             platform_found = metadata != NULL;
             if (platform_found) {
                 if (!json_equals(metadata, "name", platform_package) &&
                     !json_equals(metadata, "name", "@openai/codex")) {
                     reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
                 } else {
-                    const char *relative = strstr(script, "\"bin\"") ||
-                                           strstr(script, "\"bin/codex\"") ?
-                                           "vendor/" CODEX_TRIPLE "/bin/codex" :
-                                           "vendor/" CODEX_TRIPLE "/codex/codex";
-                    reason = open_relative(discovery, platform, relative, false, payload);
+                    reason = open_codex_payload(discovery, platform, payload);
                 }
             }
             json_object_put(metadata);
             free(platform);
             if (platform_found)
                 break;
+            if (evidence != ARG_REGISTRY_UNVERIFIED_PRODUCT) {
+                reason = evidence;
+                break;
+            }
         }
         char *slash = strrchr(directory, '/');
         slash[slash == directory ? 1 : 0] = '\0';
     }
     free(directory);
-    if (!platform_found && !discovery->scan->failure) {
-        const char *relative = strstr(script, "\"bin\"") || strstr(script, "\"bin/codex\"") ?
-                               "vendor/" CODEX_TRIPLE "/bin/codex" :
-                               "vendor/" CODEX_TRIPLE "/codex/codex";
-        reason = open_relative(discovery, package, relative, false, payload);
+    if (!platform_found && reason == ARG_REGISTRY_NOT_FOUND && !discovery->scan->failure) {
+        reason = open_codex_payload(discovery, package, payload);
     }
     return reason == ARG_REGISTRY_NOT_FOUND ? ARG_REGISTRY_UNVERIFIED_PRODUCT : reason;
 }
@@ -987,22 +1100,22 @@ static ArgRegistryReason npm_codex(Discovery *discovery, const File *entry,
                                     Selection *selection, bool *identified)
 {
     if (!ends_with(entry->path, "/@openai/codex/bin/codex.js") ||
-        !node_shebang(script) || !text_contains(script, "vendor", "process.platform") ||
-        !text_contains(script, "child_process", "spawn("))
+        !node_shebang(script))
         return ARG_REGISTRY_UNVERIFIED_PRODUCT;
 
     char *bin = parent_path(discovery, entry->path);
     char *package = bin ? parent_path(discovery, bin) : NULL;
+    ArgRegistryReason metadata_reason = ARG_REGISTRY_INSPECTION_FAILED;
     struct json_object *metadata = package ?
-        read_json(discovery, package, "package.json", false) : NULL;
+        read_json(discovery, package, "package.json", false, &metadata_reason) : NULL;
     struct json_object *bin_map = NULL;
     bool has_bin = metadata && json_object_object_get_ex(metadata, "bin", &bin_map) &&
                    (json_equals(bin_map, "codex", "bin/codex.js") ||
                     json_equals(bin_map, "codex", "./bin/codex.js"));
-    ArgRegistryReason reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+    ArgRegistryReason reason = evidence_failure(metadata_reason);
     if (has_bin && json_equals(metadata, "name", "@openai/codex")) {
         *identified = true;
-        reason = npm_codex_target(discovery, package, script, payload);
+        reason = npm_codex_target(discovery, package, payload);
         if (reason == ARG_REGISTRY_UNVERIFIED_PRODUCT && npm_windows_platform(discovery, package))
             reason = ARG_REGISTRY_WINDOWS_NPM;
         if (!reason) {
@@ -1033,8 +1146,7 @@ static ArgRegistryReason inspect_vscode(Discovery *discovery, const File *entry,
 
     char *directory = parent_path(discovery, entry->path);
     if (directory && script) {
-        if (managed || !ends_with(entry->path, "/bin/code") ||
-            !text_contains(script, "ELECTRON_RUN_AS_NODE", "resources/app/out/cli.js")) {
+        if (managed || !ends_with(entry->path, "/bin/code")) {
             free(directory);
             return ARG_REGISTRY_UNVERIFIED_PRODUCT;
         }
@@ -1042,8 +1154,12 @@ static ArgRegistryReason inspect_vscode(Discovery *discovery, const File *entry,
         free(directory);
         directory = root;
     }
-    struct json_object *product = directory ?
-        read_json(discovery, directory, "resources/app/product.json", managed) : NULL;
+    File product_file = {.fd = -1}, cli_file = {.fd = -1};
+    ArgRegistryReason product_reason = directory ?
+        open_relative(discovery, directory, "resources/app/product.json", managed, &product_file) :
+        ARG_REGISTRY_INSPECTION_FAILED;
+    struct json_object *product = !product_reason ?
+        read_json_file(discovery, &product_file, &product_reason) : NULL;
     static const char desktop_name[] = "Visual Studio Code";
     struct json_object *long_name;
     /* Legacy metadata used the full name in nameShort and omitted nameLong. */
@@ -1052,119 +1168,65 @@ static ArgRegistryReason inspect_vscode(Discovery *discovery, const File *entry,
                     (json_equals(product, "nameLong", desktop_name) ||
                      (!json_object_object_get_ex(product, "nameLong", &long_name) &&
                       json_equals(product, "nameShort", desktop_name)));
-    ArgRegistryReason reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+    ArgRegistryReason reason = evidence_failure(product_reason);
     if (official) {
         *identified = true;
-        if (has_file(discovery, directory, "resources/app/out/cli.js", managed)) {
+        ArgRegistryReason cli_reason =
+            open_relative(discovery, directory, "resources/app/out/cli.js", managed, &cli_file);
+        reason = evidence_failure(cli_reason);
+        if (!cli_reason && cli_file.stat.st_size > 0) {
             reason = script ? open_relative(discovery, directory, "code", managed, payload) :
                               ARG_REGISTRY_REASON_NONE;
             struct json_object *package = read_json(discovery, directory,
-                                                    "resources/app/package.json", managed);
-            if (!reason)
+                                                    "resources/app/package.json", managed, NULL);
+            if (!reason) {
                 selection->version = version_prefix(discovery,
                                       json_string(package, "version"), '\0');
+                selection->vscode_product = (FileStamp){product_file.name, product_file.stat};
+                selection->vscode_cli = (FileStamp){cli_file.name, cli_file.stat};
+                product_file.name = NULL;
+                cli_file.name = NULL;
+            }
             json_object_put(package);
         }
     }
     json_object_put(product);
+    close_file(&cli_file);
+    close_file(&product_file);
     free(directory);
     return reason;
 }
 
-static const char *next_shell_line(const char **script, size_t *length)
+/* Compare the observed file with the Ubuntu installation entry. A PATH
+ * symlink is accepted when it resolves to the same file. */
+static ArgRegistryReason installed_file(Discovery *discovery, const char *name,
+                                        const File *observed)
 {
-    while (**script) {
-        const char *start = *script;
-        const char *end = strchr(start, '\n');
-        if (!end)
-            end = start + strlen(start);
-        *script = *end ? end + 1 : end;
-        while (start < end && (*start == ' ' || *start == '\t'))
-            ++start;
-        if (start != end && *start != '#') {
-            *length = (size_t)(end - start);
-            return start;
-        }
-    }
-    *length = 0;
-    return NULL;
-}
-
-static bool shell_line(const char **script, const char *expected)
-{
-    size_t size;
-    const char *line = next_shell_line(script, &size);
-    return line && size == strlen(expected) && memcmp(line, expected, size) == 0;
-}
-
-/* Check the complete command sequence. The supported wrappers derive HERE
- * from the resolved wrapper name and end with an unconditional sibling exec.
- */
-static bool chrome_wrapper(const char *script, bool legacy)
-{
-    static const char shebang[] = "#!/bin/bash\n";
-    if (strncmp(script, shebang, sizeof(shebang) - 1) != 0)
-        return false;
-    script += sizeof(shebang) - 1;
-    if (!legacy &&
-        (!shell_line(&script, "unset chrome_posixly_correct") ||
-         !shell_line(&script, "if [[ \"$(declare -p POSIXLY_CORRECT 2>/dev/null)\" == \"declare -x \"* ]]; then") ||
-         !shell_line(&script, "chrome_posixly_correct=\"$POSIXLY_CORRECT\"") ||
-         !shell_line(&script, "fi") || !shell_line(&script, "set +o posix")))
-        return false;
-
-    if (!shell_line(&script, "export CHROME_WRAPPER=\"`readlink -f \"$0\"`\"") ||
-        !shell_line(&script, "HERE=\"`dirname \"$CHROME_WRAPPER\"`\"") ||
-        !shell_line(&script, "xdg_app_dir=\"${XDG_DATA_HOME:-$HOME/.local/share/applications}\"") ||
-        !shell_line(&script, "mkdir -p \"$xdg_app_dir\"") ||
-        !shell_line(&script, "[ -f \"$xdg_app_dir/mimeapps.list\" ] || touch \"$xdg_app_dir/mimeapps.list\""))
-        return false;
-
-    const char *channel = script;
-    if (!shell_line(&script, "export CHROME_VERSION_EXTRA=\"stable\"")) {
-        script = channel;
-        if (!shell_line(&script, "export CHROME_VERSION_EXTRA=\"beta\"")) {
-            script = channel;
-            if (!shell_line(&script, "export CHROME_VERSION_EXTRA=\"unstable\""))
-                return false;
-        }
-    }
-    if (!shell_line(&script, "export GNOME_DISABLE_CRASH_DIALOG=SET_BY_GOOGLE_CHROME") ||
-        !shell_line(&script, "exec < /dev/null") ||
-        !shell_line(&script, "exec > >(exec cat)") ||
-        !shell_line(&script, "exec 2> >(exec cat >&2)"))
-        return false;
-    if (!legacy &&
-        (!shell_line(&script, "if [ -v chrome_posixly_correct ]; then") ||
-         !shell_line(&script, "export POSIXLY_CORRECT=\"$chrome_posixly_correct\"") ||
-         !shell_line(&script, "fi")))
-        return false;
-    size_t remaining;
-    return shell_line(&script, legacy ? "exec -a \"$0\" \"$HERE/chrome\" \"$@\"" :
-                                       "exec \"$HERE/chrome\" \"$@\"") &&
-           !next_shell_line(&script, &remaining);
+    if (!strcmp(name, observed->path))
+        return ARG_REGISTRY_REASON_NONE;
+    ArgRegistryReason reason = path_compare(discovery, name, false, &observed->stat);
+    return reason == ARG_REGISTRY_REPLACED ? ARG_REGISTRY_UNVERIFIED_PRODUCT : reason;
 }
 
 static ArgRegistryReason inspect_chrome(Discovery *discovery, const File *entry,
-                                        const char *script, File *payload,
-                                        bool *identified)
+                                        const char *script, File *payload, bool *identified)
 {
-    if (script && !chrome_wrapper(script, true) && !chrome_wrapper(script, false))
+    if (script && strncmp(script, "#!/bin/bash\n", sizeof("#!/bin/bash\n") - 1) &&
+        strncmp(script, "#!/usr/bin/bash\n", sizeof("#!/usr/bin/bash\n") - 1))
         return ARG_REGISTRY_UNVERIFIED_PRODUCT;
-    if (!script && strcmp(base_name(entry->path), "chrome"))
-        return ARG_REGISTRY_UNVERIFIED_PRODUCT;
-
+    ArgRegistryReason reason = installed_file(discovery, script ? "/opt/google/chrome/google-chrome" :
+                                                               "/opt/google/chrome/chrome", entry);
+    if (reason)
+        return reason;
+    *identified = true;
     char *directory = parent_path(discovery, entry->path);
-    ArgRegistryReason reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
-    if (directory && has_file(discovery, directory, "icudtl.dat", false) &&
-        has_file(discovery, directory, "resources.pak", false)) {
-        reason = script ? open_relative(discovery, directory, "chrome", false, payload) :
-                          ARG_REGISTRY_REASON_NONE;
-        if (!reason && !binary_identity(discovery, script ? payload : entry,
-                                        "Google Chrome", "google-chrome"))
-            reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
-        *identified = !reason;
-    }
+    if (!directory)
+        return ARG_REGISTRY_INSPECTION_FAILED;
+    reason = require_file(discovery, directory, "icudtl.dat");
+    if (!reason)
+        reason = require_file(discovery, directory, "resources.pak");
+    if (!reason && script)
+        reason = open_relative(discovery, directory, "chrome", false, payload);
     free(directory);
     return reason;
 }
@@ -1198,7 +1260,21 @@ static void free_selection(Selection *selection)
     free(selection->target);
     free(selection->version);
     free(selection->payload_name);
+    free(selection->relative_name);
+    free(selection->vscode_product.name);
+    free(selection->vscode_cli.name);
     *selection = (Selection){0};
+}
+
+static ArgRegistryReason launcher_prefix(Discovery *discovery, const File *file,
+                                         char prefix[4097])
+{
+    size_t size = file->stat.st_size < 4096 ? (size_t)file->stat.st_size : 4096;
+    ArgRegistryReason reason = file_read(discovery, file, prefix, size, 0);
+    if (!reason)
+        reason = file_unchanged(discovery, file);
+    prefix[size] = '\0';
+    return reason;
 }
 
 static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
@@ -1206,7 +1282,8 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
                                             Selection *selection, bool *identified)
 {
     File entry = {.fd = -1}, payload = {.fd = -1};
-    char *script = NULL;
+    char prefix[4097];
+    const char *script = NULL;
     ArgRegistryReason reason = open_file(discovery, name, managed, &entry);
     if (reason)
         return reason;
@@ -1219,7 +1296,12 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
         goto done;
     }
     if (reason == ARG_REGISTRY_FORMAT) {
-        script = read_text(discovery, &entry);
+        ArgRegistryReason text_reason = launcher_prefix(discovery, &entry, prefix);
+        if (text_reason) {
+            reason = text_reason;
+            goto done;
+        }
+        script = prefix;
         ArgRegistryReason special = classify_script(index, name, entry.path, script);
         if (special) {
             reason = special;
@@ -1233,10 +1315,11 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
 
     ElfInfo elf = {0};
     if (native) {
-        /* Parse before looking for product strings in an arbitrary ELF. */
+        /* Check native format before using installation metadata. */
         reason = inspect_elf(discovery, &entry, &elf);
         if (reason) {
-            if (index == VSCODE)
+            if (index == VSCODE && (reason == ARG_REGISTRY_FORMAT ||
+                                    reason == ARG_REGISTRY_ARCHITECTURE))
                 (void)inspect_vscode(discovery, &entry, NULL, managed, &payload,
                                      selection, identified);
             goto done;
@@ -1256,16 +1339,11 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
             reason = npm_codex(discovery, &entry, script, &payload, selection, identified);
             break;
         }
-        *identified = codex_identity(discovery, &entry);
-        if (*identified)
-            selection->version = native_agent_version(discovery, index, &entry);
-        reason = *identified ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_UNVERIFIED_PRODUCT;
-        break;
+        /* fall through */
     case CLAUDE:
-        *identified = native && claude_identity(discovery, &entry);
-        if (*identified)
-            selection->version = native_agent_version(discovery, index, &entry);
-        reason = *identified ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_UNVERIFIED_PRODUCT;
+        reason = native ? native_agent(discovery, index, &entry, &selection->version) :
+                          ARG_REGISTRY_UNVERIFIED_PRODUCT;
+        *identified = !reason;
         break;
     }
     if (reason)
@@ -1276,17 +1354,6 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
         reason = inspect_elf(discovery, target, &elf);
         if (reason)
             goto done;
-        if (index == CODEX && !codex_identity(discovery, target)) {
-            reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
-            goto done;
-        }
-    }
-    /* Code's Linux Desktop build ships Electron. Its fuse wire and runtime
-     * marker are independent of the adjacent product and CLI resources. */
-    if (index == VSCODE && !vscode_desktop_binary(discovery, target)) {
-        *identified = false;
-        reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
-        goto done;
     }
     reason = executable_access(discovery, &entry);
     if (!reason && target != &entry)
@@ -1295,19 +1362,21 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
         goto done;
 
     selection->interpreter = interpreter_state(discovery, &elf);
-    if (script && index == CHROME)
+    if (script && index == CHROME) {
+        selection->chrome_wrapper = true;
         selection->interpreter = require_both(selection->interpreter,
                                               fixed_shell(discovery, "/bin/bash"));
+    }
     if (selection->node)
         selection->interpreter = require_both(selection->interpreter,
                                              fixed_shell(discovery, "/usr/bin/env"));
-    if (!path_matches(discovery, name, managed, &entry.stat) ||
-        !path_matches(discovery, entry.path, managed, &entry.stat) ||
-        !path_matches(discovery, target->name, managed, &target->stat) ||
-        !path_matches(discovery, target->path, managed, &target->stat)) {
-        reason = ARG_REGISTRY_REPLACED;
+    reason = path_compare(discovery, name, managed, &entry.stat);
+    if (!reason && strcmp(name, entry.path))
+        reason = path_compare(discovery, entry.path, managed, &entry.stat);
+    if (!reason && target != &entry)
+        reason = path_compare(discovery, target->name, managed, &target->stat);
+    if (reason)
         goto done;
-    }
 
     if (index == CHROME)
         selection->version = chrome_version(discovery, target->path);
@@ -1318,7 +1387,13 @@ static ArgRegistryReason inspect_candidate(Discovery *discovery, int index,
     if (target != &entry)
         selection->payload_name = copy_string(discovery, target->name);
 done:
-    free(script);
+    if (reason && !inspection_incomplete(reason)) {
+        ArgRegistryReason current = file_unchanged(discovery, &entry);
+        if (!current && payload.fd >= 0)
+            current = file_unchanged(discovery, &payload);
+        if (current)
+            reason = current;
+    }
     close_file(&payload);
     close_file(&entry);
     if (reason)
@@ -1331,18 +1406,20 @@ static ArgRegistryReason check_current_link(Discovery *discovery)
     int vscode = open_beneath(discovery->root_fd, "vscode", O_PATH | O_DIRECTORY);
     if (vscode < 0) {
         int error = errno;
+        if (error != ENOENT)
+            return path_error(discovery, error);
         struct stat info;
-        if (error == ENOENT && fstatat(discovery->root_fd, "vscode", &info,
-                                       AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(info.st_mode))
-            return ARG_REGISTRY_BROKEN_LINK;
-        return path_error(discovery, error);
+        if (fstatat_retry(discovery->root_fd, "vscode", &info, AT_SYMLINK_NOFOLLOW) == 0)
+            return S_ISLNK(info.st_mode) ? ARG_REGISTRY_BROKEN_LINK : ARG_REGISTRY_REPLACED;
+        error = errno;
+        return error == ENOENT ? ARG_REGISTRY_NOT_FOUND : inspection_error(discovery, error);
     }
 
     struct stat link;
-    if (fstatat(vscode, "current", &link, AT_SYMLINK_NOFOLLOW) < 0) {
+    if (fstatat_retry(vscode, "current", &link, AT_SYMLINK_NOFOLLOW) < 0) {
         int error = errno;
         close(vscode);
-        return path_error(discovery, error);
+        return error == ENOENT ? ARG_REGISTRY_NOT_FOUND : inspection_error(discovery, error);
     }
     close(vscode);
     if (!S_ISLNK(link.st_mode))
@@ -1353,10 +1430,12 @@ static ArgRegistryReason check_current_link(Discovery *discovery)
         return errno == ENOENT ? ARG_REGISTRY_BROKEN_LINK : path_error(discovery, errno);
 
     struct stat entry;
-    bool is_link = fstatat(current, "code", &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
-                   S_ISLNK(entry.st_mode);
+    int stat_result = fstatat_retry(current, "code", &entry, AT_SYMLINK_NOFOLLOW);
+    int error = errno;
     close(current);
-    if (is_link) {
+    if (stat_result < 0)
+        return error == ENOENT ? ARG_REGISTRY_NOT_FOUND : inspection_error(discovery, error);
+    if (S_ISLNK(entry.st_mode)) {
         int fd = open_beneath(discovery->root_fd, managed_entry, O_PATH);
         if (fd < 0)
             return errno == ENOENT ? ARG_REGISTRY_BROKEN_LINK : path_error(discovery, errno);
@@ -1365,38 +1444,202 @@ static ArgRegistryReason check_current_link(Discovery *discovery)
     return ARG_REGISTRY_REASON_NONE;
 }
 
-static bool root_matches(Discovery *discovery, const ArgStateIo *io)
+static ArgRegistryReason root_compare(Discovery *discovery, const ArgStateIo *io)
 {
     char *current_path = NULL;
     int fd = -1;
     errno = 0;
-    if (arg_state_apps_root(io, &current_path, &fd) != ARG_OK) {
-        note_resource(discovery, errno);
-        return false;
-    }
+    if (arg_state_apps_root(io, &current_path, &fd) != ARG_OK)
+        return inspection_error(discovery, errno);
     struct stat first, second;
-    bool same = fstat(fd, &first) == 0 && fstat(discovery->root_fd, &second) == 0 &&
-                same_directory(&first, &second) &&
-                strcmp(current_path, discovery->root_path) == 0;
+    ArgRegistryReason reason = ARG_REGISTRY_REASON_NONE;
+    if (fstat_retry(fd, &first) < 0 || fstat_retry(discovery->root_fd, &second) < 0)
+        reason = inspection_error(discovery, errno);
+    else if (!same_directory(&first, &second) || !same_directory(&first, &discovery->root_stat) ||
+             strcmp(current_path, discovery->root_path))
+        reason = ARG_REGISTRY_REPLACED;
     close(fd);
     free(current_path);
-    return same;
+    return reason;
 }
 
-static char *path_directory(Discovery *discovery, const char *part, size_t length)
+static ArgRegistryReason cwd_name(Discovery *discovery, char name[PATH_MAX])
 {
-    if (!length)
-        return copy_string(discovery, discovery->scan->cwd);
-    char *name = strndup(part, length);
-    if (!name) {
-        discovery->scan->failure = ARG_REGISTRY_RESOURCES;
-        return NULL;
+    int fd = discovery->scan->cwd_fd;
+    char proc[32];
+    fd_path(fd, proc);
+    ssize_t length = readlinkat_retry(AT_FDCWD, proc, name, PATH_MAX);
+    if (length < 0)
+        return inspection_error(discovery, errno);
+    if (length == 0 || length >= PATH_MAX || name[0] != '/')
+        return ARG_REGISTRY_INSPECTION_FAILED;
+    name[length] = '\0';
+    struct stat pinned, named;
+    if (fstat_retry(fd, &pinned) < 0)
+        return inspection_error(discovery, errno);
+    if (fstatat_retry(AT_FDCWD, name, &named, 0) < 0)
+        return recheck_failure(path_error(discovery, errno));
+    return same_directory(&pinned, &named) ? ARG_REGISTRY_REASON_NONE : ARG_REGISTRY_REPLACED;
+}
+
+static ArgRegistryReason relative_compare(Discovery *discovery, const char *name,
+                                           const struct stat *expected)
+{
+    return name_compare(discovery, discovery->scan->cwd_fd, name, 0, expected);
+}
+
+static bool shell_skips(int error)
+{
+    return error == ENOENT || error == ENOTDIR || error == EACCES ||
+           error == EPERM || error == ELOOP;
+}
+
+/* These errors from the pinned lookup make the path unusable as it stands.
+ * An error resolving the separate absolute spelling does not prove this. */
+static ArgRegistryReason relative_path_error(Discovery *discovery, const char *entry,
+                                             int error)
+{
+    if (error == EACCES || error == EPERM) {
+        /* A failed attribute lookup alone does not establish that lookup
+         * for execution is denied. Test that through the same pinned base. */
+        if (access_at(discovery->scan->cwd_fd, entry) == 0)
+            return ARG_REGISTRY_INSPECTION_FAILED;
+        int access_error = errno;
+        note_resource(discovery, access_error);
+        return access_error == EACCES || access_error == EPERM ? ARG_REGISTRY_PERMISSION :
+                                                                ARG_REGISTRY_INSPECTION_FAILED;
     }
-    if (name[0] == '/')
-        return name;
-    char *absolute = join_path(discovery, discovery->scan->cwd, name);
-    free(name);
-    return absolute;
+    if (shell_skips(error))
+        return path_error(discovery, error);
+    note_resource(discovery, error);
+    return ARG_REGISTRY_INSPECTION_FAILED;
+}
+
+static ArgRegistryReason unmapped_program(Discovery *discovery, int cwd_fd,
+                                          const char *entry, const struct stat *expected)
+{
+    /* Inspect only an already observed regular target. Reopen the pinned inode
+     * for reading, so a replacement cannot turn the read into a special open. */
+    File file = {.fd = openat_retry(cwd_fd, entry, O_PATH | O_CLOEXEC), .stat = *expected};
+    if (file.fd < 0) {
+        return inspection_error(discovery, errno);
+    }
+    ArgRegistryReason reason = fd_compare(discovery, file.fd, expected);
+    if (!reason) {
+        reason = executable_access(discovery, &file);
+        if (!reason) {
+            char proc[32];
+            fd_path(file.fd, proc);
+            int reader = open_retry(proc, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+            if (reader < 0)
+                reason = inspection_error(discovery, errno);
+            close(file.fd);
+            file.fd = reader;
+            if (reader >= 0 && !(reason = fd_compare(discovery, reader, expected))) {
+                unsigned char ident[EI_NIDENT] = {0};
+                reason = file_class(discovery, &file, ident);
+                if (!reason) {
+                    ElfInfo elf = {0};
+                    reason = inspect_elf(discovery, &file, &elf);
+                } else if (reason == ARG_REGISTRY_FORMAT && ident[0] == '#' && ident[1] == '!') {
+                    /* A script may still be a supported launcher. */
+                    reason = ARG_REGISTRY_INSPECTION_FAILED;
+                }
+            }
+        }
+    }
+    close_file(&file);
+    if ((reason == ARG_REGISTRY_PERMISSION || reason == ARG_REGISTRY_FORMAT ||
+         reason == ARG_REGISTRY_ARCHITECTURE || reason == ARG_REGISTRY_WINDOWS_EXE) &&
+        relative_compare(discovery, entry, expected) == ARG_REGISTRY_REASON_NONE)
+        return reason;
+    return ARG_REGISTRY_INSPECTION_FAILED;
+}
+
+/* Look up relative entries at the pinned directory before asking Linux for an
+ * absolute spelling. Return an absolute diagnostic path for a rejected entry
+ * when available. Only a potentially usable entry can block a later candidate.
+ */
+static ArgRegistryReason path_candidate(Discovery *discovery, const char *part,
+                                       size_t length, const char *name, bool shell,
+                                       char **path, char **relative)
+{
+    *path = NULL;
+    *relative = NULL;
+    char *directory = length ? strndup(part, length) : NULL;
+    if (length && !directory) {
+        discovery->scan->failure = ARG_REGISTRY_RESOURCES;
+        return ARG_REGISTRY_RESOURCES;
+    }
+    char *entry = directory ? join_path(discovery, directory, name) :
+                              copy_string(discovery, name);
+    free(directory);
+    if (!entry)
+        return ARG_REGISTRY_RESOURCES;
+    if (entry[0] == '/') {
+        *path = entry;
+        return ARG_REGISTRY_REASON_NONE;
+    }
+
+    int fd = discovery->scan->cwd_fd;
+    if (fd < 0) {
+        free(entry);
+        return ARG_REGISTRY_INSPECTION_FAILED;
+    }
+    if (shell && access_at(fd, entry) < 0) {
+        int error = errno;
+        free(entry);
+        note_resource(discovery, error);
+        return shell_skips(error) ? ARG_REGISTRY_NOT_FOUND : ARG_REGISTRY_INSPECTION_FAILED;
+    }
+
+    int flags = shell ? 0 : AT_SYMLINK_NOFOLLOW;
+    struct stat pinned, target;
+    bool observed = fstatat_retry(fd, entry, &pinned, flags) == 0;
+    ArgRegistryReason reason = ARG_REGISTRY_REASON_NONE;
+    if (!observed) {
+        int error = errno;
+        reason = relative_path_error(discovery, entry, error);
+    } else if (shell && S_ISDIR(pinned.st_mode)) {
+        reason = ARG_REGISTRY_NOT_FOUND;
+    } else if (!shell) {
+        target = pinned;
+        if (S_ISLNK(pinned.st_mode) && fstatat_retry(fd, entry, &target, 0) < 0) {
+            int error = errno;
+            reason = error == ENOENT ? ARG_REGISTRY_BROKEN_LINK :
+                                       relative_path_error(discovery, entry, error);
+        } else if (!S_ISREG(target.st_mode)) {
+            reason = ARG_REGISTRY_FILE_TYPE;
+        }
+    }
+    if (shell && reason && reason != ARG_REGISTRY_INSPECTION_FAILED)
+        reason = ARG_REGISTRY_NOT_FOUND;
+    char base[PATH_MAX];
+    if (reason != ARG_REGISTRY_NOT_FOUND && !discovery->scan->failure &&
+        cwd_name(discovery, base) == ARG_REGISTRY_REASON_NONE) {
+        char *absolute = join_path(discovery, base, entry);
+        if (absolute) {
+            if (observed &&
+                name_compare(discovery, AT_FDCWD, absolute, flags, &pinned) ==
+                    ARG_REGISTRY_REASON_NONE) {
+                /* The normal inspector preserves product and boundary diagnostics. */
+                *path = absolute;
+                *relative = entry;
+                return ARG_REGISTRY_REASON_NONE;
+            }
+            /* The spelling is unusable. A rejection still needs separate
+             * evidence from the pinned entry, never just this failed check. */
+            if (reason && reason != ARG_REGISTRY_INSPECTION_FAILED)
+                *path = absolute;
+            else
+                free(absolute);
+        }
+    }
+    if (!reason)
+        reason = shell || discovery->scan->failure ? ARG_REGISTRY_INSPECTION_FAILED :
+                                                   unmapped_program(discovery, fd, entry, &target);
+    free(entry);
+    return reason;
 }
 
 static bool record_candidate(Discovery *discovery, ArgRegistryProgram *program,
@@ -1438,8 +1681,26 @@ static bool foreign_candidate(ArgRegistryReason reason)
 typedef struct {
     bool identified;
     bool incomplete;
+    bool blocked;
+    bool blocked_relative;
     Selection selection;
 } Search;
+
+static void candidate_failure(ArgRegistryProgram *program, Search *search,
+                               ArgRegistryReason reason, bool identified)
+{
+    bool foreign = foreign_candidate(reason);
+    bool product_failure = identified && !foreign;
+    if (!program->reason || (product_failure && !search->identified))
+        program->reason = reason;
+    search->identified |= product_failure;
+    search->incomplete |= !foreign && !identified;
+    if (reason == ARG_REGISTRY_INSPECTION_FAILED) {
+        search->blocked = true;
+        if (!search->identified)
+            program->reason = reason;
+    }
+}
 
 static bool try_candidate(Discovery *discovery, ArgRegistryProgram *program,
                           int index, const char *path, ArgRegistrySource source,
@@ -1463,11 +1724,7 @@ static bool try_candidate(Discovery *discovery, ArgRegistryProgram *program,
         program->source = source;
         return true;
     }
-    search->identified |= identified && !foreign_candidate(reason);
-    search->incomplete |= !foreign_candidate(reason) && !identified;
-    if (!program->reason) {
-        program->reason = reason;
-    }
+    candidate_failure(program, search, reason, identified);
     return false;
 }
 
@@ -1479,7 +1736,7 @@ static void find_program(Discovery *discovery, int index, Search *search)
         bool found = path && try_candidate(discovery, program, index, path,
                                            ARG_REGISTRY_SOURCE_MANAGED, search);
         free(path);
-        if (found)
+        if (found || search->blocked)
             return;
     }
 
@@ -1488,21 +1745,33 @@ static void find_program(Discovery *discovery, int index, Search *search)
     while (value && !discovery->scan->failure) {
         const char *end = strchr(value, ':');
         size_t length = end ? (size_t)(end - value) : strlen(value);
-        char *dir = path_directory(discovery, value, length);
-        if (!dir)
-            return;
-        bool found = false;
         for (size_t i = 0; spec->names[i] && !discovery->scan->failure; ++i) {
-            char *path = join_path(discovery, dir, spec->names[i]);
-            found = path && try_candidate(discovery, program, index, path,
-                                          ARG_REGISTRY_SOURCE_PATH, search);
+            char *path, *relative;
+            ArgRegistryReason reason = path_candidate(discovery, value, length,
+                                                       spec->names[i], false, &path, &relative);
+            if (reason) {
+                if (path)
+                    record_candidate(discovery, program, path, ARG_REGISTRY_SOURCE_PATH, reason);
+                free(path);
+                if (reason != ARG_REGISTRY_NOT_FOUND)
+                    candidate_failure(program, search, reason, false);
+                if (search->blocked) {
+                    search->blocked_relative = true;
+                    return;
+                }
+                continue;
+            }
+            bool found = try_candidate(discovery, program, index, path,
+                                       ARG_REGISTRY_SOURCE_PATH, search);
             free(path);
-            if (found)
-                break;
+            if (found) {
+                search->selection.relative_name = relative;
+                return;
+            }
+            free(relative);
+            if (search->blocked)
+                return;
         }
-        free(dir);
-        if (found)
-            return;
         value = end ? end + 1 : NULL;
     }
 
@@ -1521,12 +1790,12 @@ static void find_program(Discovery *discovery, int index, Search *search)
         bool found = try_candidate(discovery, program, index, location,
                                    ARG_REGISTRY_SOURCE_OFFICIAL, search);
         free(local);
-        if (found)
+        if (found || search->blocked)
             return;
     }
 }
 
-static bool selection_matches(Discovery *discovery, int index, const Search *search)
+static ArgRegistryReason selection_compare(Discovery *discovery, int index, const Search *search)
 {
     const Selection *selection = &search->selection;
     const ArgRegistryProgram *program = &discovery->scan->data->programs[index];
@@ -1535,95 +1804,124 @@ static bool selection_matches(Discovery *discovery, int index, const Search *sea
     const struct stat *launch = index == VSCODE ? &selection->target_stat :
                                                    &selection->entry_stat;
     discovery->external_desktop = index == VSCODE && !managed;
-    bool matches = (!managed || check_current_link(discovery) == ARG_REGISTRY_REASON_NONE) &&
-           path_matches(discovery, name, managed, &selection->entry_stat) &&
-           path_matches(discovery, selection->path, managed, launch) &&
-           path_matches(discovery, selection->target, managed, &selection->target_stat) &&
-           (!selection->payload_name ||
-            path_matches(discovery, selection->payload_name, managed, &selection->target_stat));
+    ArgRegistryReason reason = managed ? recheck_failure(check_current_link(discovery)) :
+                                        ARG_REGISTRY_REASON_NONE;
+    if (!reason && selection->relative_name)
+        reason = relative_compare(discovery, selection->relative_name, &selection->entry_stat);
+    const struct {
+        const char *name;
+        const struct stat *expected;
+    } paths[] = {
+        {name, &selection->entry_stat},
+        {selection->path, launch},
+        {selection->target, &selection->target_stat},
+        {selection->payload_name, &selection->target_stat},
+        {selection->vscode_product.name, &selection->vscode_product.stat},
+        {selection->vscode_cli.name, &selection->vscode_cli.stat},
+    };
+    for (size_t i = 0; !reason && i < sizeof(paths) / sizeof(*paths); ++i)
+        if (paths[i].name)
+            reason = path_compare(discovery, paths[i].name, managed, paths[i].expected);
     discovery->external_desktop = false;
-    return matches;
+    return reason;
 }
 
-static void discard_replaced(Discovery *discovery, int index, Search *search)
+static void discard_selection(Discovery *discovery, int index, Search *search,
+                               ArgRegistryReason reason)
 {
     ArgRegistryProgram *program = &discovery->scan->data->programs[index];
     ArgRegistryCandidate *candidates = (ArgRegistryCandidate *)program->candidates;
-    candidates[program->candidate_count - 1].reason = ARG_REGISTRY_REPLACED;
+    candidates[program->candidate_count - 1].reason = reason;
     program->source = ARG_REGISTRY_SOURCE_NONE;
-    if (!program->reason)
-        program->reason = ARG_REGISTRY_REPLACED;
-    search->incomplete = true;
+    candidate_failure(program, search, reason, false);
     free_selection(&search->selection);
 }
 
-static ArgCheckState command_state(Discovery *discovery, const char *name, bool node,
-                                    const char *fixed_path, ArgProgramPresence *presence)
+/* The execution environment uses the captured PATH. Recognise tools by
+ * Ubuntu system locations, including aliases to the same file. */
+static ArgCheckState command_state(Discovery *discovery, const char *name,
+                                    ArgProgramPresence *presence)
 {
-    const char *part = discovery->scan->environment[ENV_PATH];
-    bool tried_fixed = false;
-    bool unknown = false;
-    bool identified = false;
-    bool incomplete = false;
-    while (!discovery->scan->failure) {
-        const char *end = part ? strchr(part, ':') : NULL;
-        char *path;
-        if (part) {
-            char *dir = path_directory(discovery, part,
-                                       end ? (size_t)(end - part) : strlen(part));
-            path = dir ? join_path(discovery, dir, name) : NULL;
-            free(dir);
-        } else if (!tried_fixed && fixed_path) {
-            path = copy_string(discovery, fixed_path);
-            tried_fixed = true;
-        } else {
-            break;
-        }
-        if (!path)
-            break;
+    char installed[64];
+    snprintf(installed, sizeof(installed), "/usr/bin/%s", name);
+    bool identified = false, unknown = !discovery->scan->environment[ENV_PATH];
+    for (const char *part = discovery->scan->environment[ENV_PATH];
+         part && !discovery->scan->failure;) {
+        const char *end = strchr(part, ':');
+        size_t length = end ? (size_t)(end - part) : strlen(part);
+        char *path, *relative;
+        ArgRegistryReason reason = path_candidate(discovery, part, length, name,
+                                                   !presence, &path, &relative);
         part = end ? end + 1 : NULL;
+        if (reason) {
+            free(path);
+            if (inspection_incomplete(reason)) {
+                unknown = true;
+                break;
+            }
+            continue;
+        }
 
         File file = {.fd = -1};
-        ArgRegistryReason reason = open_file(discovery, path, false, &file);
-        free(path);
-        incomplete |= reason != ARG_REGISTRY_REASON_NONE && reason != ARG_REGISTRY_NOT_FOUND;
+        reason = open_file(discovery, path, false, &file);
         if (!reason && presence) {
-            if (binary_identity(discovery, &file, "XTerm", "xterm"))
-                identified = true;
-            else
-                reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+            reason = installed_file(discovery, installed, &file);
+            identified |= !reason;
+            if (reason == ARG_REGISTRY_UNVERIFIED_PRODUCT)
+                reason = ARG_REGISTRY_REASON_NONE;
         }
-        ElfInfo elf = {0};
         if (!reason)
             reason = executable_access(discovery, &file);
-        bool runnable_name = !reason;
+        if (!reason)
+            reason = installed_file(discovery, installed, &file);
+        ElfInfo elf = {0};
         if (!reason)
             reason = inspect_elf(discovery, &file, &elf);
-        if (!reason && node &&
-            !binary_identity(discovery, &file, "libnode.so", "_ZN4node5Start") &&
-            !binary_identity(discovery, &file, "NODE_OPTIONS", "node::"))
-            reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
-        if (!reason && !node && !presence &&
-            !binary_identity(discovery, &file, "org.freedesktop.systemd1", "systemd-run"))
-            reason = ARG_REGISTRY_UNVERIFIED_PRODUCT;
+        if (!reason && relative)
+            reason = relative_compare(discovery, relative, &file.stat);
+        if (!reason)
+            reason = path_compare(discovery, path, false, &file.stat);
         ArgCheckState loader = !reason ? interpreter_state(discovery, &elf) : ARG_CHECK_FAILED;
         close_file(&file);
+        free(relative);
+        free(path);
         if (loader == ARG_CHECK_PASSED) {
             if (presence)
                 *presence = ARG_PROGRAM_PRESENT;
             return loader;
         }
-        if (node && runnable_name)
-            return reason == ARG_REGISTRY_UNVERIFIED_PRODUCT ||
-                   reason == ARG_REGISTRY_INSPECTION_FAILED ? ARG_CHECK_UNKNOWN : loader;
-        unknown |= loader == ARG_CHECK_UNKNOWN || reason == ARG_REGISTRY_REPLACED ||
-                   reason == ARG_REGISTRY_INSPECTION_FAILED ||
-                   reason == ARG_REGISTRY_UNVERIFIED_PRODUCT;
+        if (inspection_incomplete(reason) || reason == ARG_REGISTRY_UNVERIFIED_PRODUCT ||
+            loader == ARG_CHECK_UNKNOWN) {
+            /* An executable earlier on PATH cannot be skipped as uninstalled. */
+            unknown = true;
+            break;
+        }
+        if (reason == ARG_REGISTRY_FORMAT || reason == ARG_REGISTRY_ARCHITECTURE ||
+            reason == ARG_REGISTRY_WINDOWS_EXE || !reason)
+            break;
     }
-    if (presence)
+    if (presence) {
+        if (!identified && !discovery->scan->failure) {
+            File system = {.fd = -1};
+            ArgRegistryReason reason = open_file(discovery, installed, false, &system);
+            identified = !reason;
+            unknown |= reason != ARG_REGISTRY_NOT_FOUND && !identified;
+            close_file(&system);
+        }
         *presence = identified ? ARG_PROGRAM_PRESENT :
-                    unknown || incomplete ? ARG_PROGRAM_PRESENCE_UNKNOWN : ARG_PROGRAM_ABSENT;
+                    unknown ? ARG_PROGRAM_PRESENCE_UNKNOWN : ARG_PROGRAM_ABSENT;
+    }
     return unknown ? ARG_CHECK_UNKNOWN : ARG_CHECK_FAILED;
+}
+
+static ArgCheckState chrome_wrapper_tools(Discovery *discovery)
+{
+    if (!discovery->scan->environment[ENV_PATH] || discovery->scan->chrome_shell_override)
+        return ARG_CHECK_UNKNOWN;
+    ArgCheckState state = ARG_CHECK_PASSED;
+    for (size_t i = 0; i < sizeof(chrome_tools) / sizeof(*chrome_tools); ++i)
+        state = require_both(state, command_state(discovery, chrome_tools[i], NULL));
+    return state;
 }
 
 static int64_t monotonic_ms(void);
@@ -1736,17 +2034,25 @@ static ProbeResult run_probe(Discovery *discovery, int program, char *const argv
                              char *const environment[])
 {
     int pipes[2] = {-1, -1};
-    int input = above_stdio(open("/dev/null", O_RDONLY | O_CLOEXEC));
-    int executable = fcntl(program, F_DUPFD_CLOEXEC, 3);
+    int executable = -1;
     ProbeResult result = PROBE_UNKNOWN;
-    if (input < 0 || executable < 0 || pipe2(pipes, O_CLOEXEC) < 0) {
+    int input = above_stdio(open_retry("/dev/null", O_RDONLY | O_CLOEXEC));
+    if (input < 0) {
+        note_resource(discovery, errno);
+        goto close_fds;
+    }
+    executable = fcntl(program, F_DUPFD_CLOEXEC, 3);
+    if (executable < 0 || pipe2(pipes, O_CLOEXEC) < 0) {
         note_resource(discovery, errno);
         goto close_fds;
     }
     pipes[0] = above_stdio(pipes[0]);
+    if (pipes[0] < 0) {
+        note_resource(discovery, errno);
+        goto close_fds;
+    }
     pipes[1] = above_stdio(pipes[1]);
-    if (pipes[0] < 0 || pipes[1] < 0 ||
-        fcntl(pipes[0], F_SETFL, O_NONBLOCK) < 0) {
+    if (pipes[1] < 0 || fcntl(pipes[0], F_SETFL, O_NONBLOCK) < 0) {
         note_resource(discovery, errno);
         goto close_fds;
     }
@@ -1809,9 +2115,10 @@ static ProbeResult run_probe(Discovery *discovery, int program, char *const argv
         ssize_t n = read(pipes[0], buffer, sizeof(buffer));
         if (n == 0)
             eof = true;
-        else if (n < 0 && errno != EAGAIN && errno != EINTR)
+        else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+            note_resource(discovery, errno);
             break;
-        else if (n > 0) {
+        } else if (n > 0) {
             total += (size_t)n;
             if (total > PROBE_OUTPUT)
                 break;
@@ -1845,7 +2152,7 @@ static ArgCheckState gui_state(Discovery *discovery, bool wayland)
         char *socket = join_path(discovery, saved[ENV_RUNTIME], "wayland-0");
         struct stat info;
         if (socket) {
-            int result = stat(socket, &info);
+            int result = fstatat_retry(AT_FDCWD, socket, &info, 0);
             if (result == 0 && S_ISSOCK(info.st_mode))
                 display = "wayland-0";
             else if (result < 0 && errno != ENOENT && errno != ENOTDIR) {
@@ -1906,6 +2213,7 @@ typedef struct {
     ArgCheckState x11;
     ArgCheckState wayland;
     ArgCheckState node;
+    ArgCheckState chrome_tools;
 } Runtime;
 
 static void add_dependency(RegistryData *data, int index, ArgRegistryDependencyId id,
@@ -1981,9 +2289,9 @@ static void finish_program(RegistryData *data, int index, Search *search,
         program->version = selection->version;
         program->view.presence = ARG_PROGRAM_PRESENT;
         program->view.executable = ARG_CHECK_PASSED;
-        free(selection->payload_name);
-        *selection = (Selection){.node = selection->node,
-                                 .interpreter = selection->interpreter};
+        selection->path = NULL;
+        selection->target = NULL;
+        selection->version = NULL;
 
         add_dependency(data, index, ARG_REGISTRY_INTERPRETER, selection->interpreter, false);
         ArgCheckState requirements = require_both(runtime->systemd_run, runtime->manager);
@@ -1994,6 +2302,8 @@ static void finish_program(RegistryData *data, int index, Search *search,
         }
         if (agent)
             requirements = require_both(requirements, runtime->xterm);
+        if (selection->chrome_wrapper)
+            requirements = require_both(requirements, runtime->chrome_tools);
 
         ArgCheckState gui = runtime->x11;
         if (!agent) {
@@ -2013,8 +2323,7 @@ static void finish_program(RegistryData *data, int index, Search *search,
                                  search->incomplete ? ARG_PROGRAM_PRESENCE_UNKNOWN :
                                                       ARG_PROGRAM_ABSENT;
         if (program->reason) {
-            program->view.executable = program->reason == ARG_REGISTRY_INSPECTION_FAILED ||
-                                       program->reason == ARG_REGISTRY_REPLACED ?
+            program->view.executable = search->blocked || inspection_incomplete(program->reason) ?
                                        ARG_CHECK_UNKNOWN : ARG_CHECK_FAILED;
         } else {
             program->reason = ARG_REGISTRY_NOT_FOUND;
@@ -2022,6 +2331,13 @@ static void finish_program(RegistryData *data, int index, Search *search,
     }
     program->view.issue = public_issue(program->reason);
     program->view.detail = arg_registry_reason_text(program->reason);
+    if (selection->chrome_wrapper && runtime->chrome_tools == ARG_CHECK_FAILED)
+        program->view.detail = "Chrome wrapper tool unavailable on PATH";
+    else if (selection->chrome_wrapper && program->reason == ARG_REGISTRY_UNCONFIRMED &&
+             runtime->chrome_tools == ARG_CHECK_UNKNOWN)
+        program->view.detail = "Chrome wrapper tools could not be verified in the launch environment";
+    else if (search->blocked_relative && program->reason == ARG_REGISTRY_INSPECTION_FAILED)
+        program->view.detail = "Earlier relative PATH candidate could not be verified by absolute path";
 }
 
 static void initialize_data(RegistryData *data, bool initial)
@@ -2063,7 +2379,8 @@ static void destroy_scan(ArgRegistryScan *scan)
 {
     for (size_t i = 0; i < ENV_COUNT; ++i)
         free(scan->environment[i]);
-    free(scan->cwd);
+    if (scan->cwd_fd >= 0)
+        close(scan->cwd_fd);
     destroy_data(scan->data);
     free(scan);
 }
@@ -2096,15 +2413,33 @@ static void fail_attempt(ArgRegistry *registry, ArgRegistryReason reason)
 
 static bool capture_environment(ArgRegistryScan *scan)
 {
+    scan->cwd_fd = -1;
     for (size_t i = 0; i < ENV_COUNT; ++i) {
         const char *value = getenv(environment_names[i]);
         if (value && !(scan->environment[i] = strdup(value)))
             return false;
     }
-    scan->cwd = getcwd(NULL, 0);
-    if (!scan->cwd)
-        return false;
-    return true;
+    const char *bash_env = getenv("BASH_ENV");
+    const char *shellopts = getenv("SHELLOPTS");
+    scan->chrome_shell_override = (bash_env && *bash_env) ||
+        (shellopts && (strstr(shellopts, "errexit") || strstr(shellopts, "noexec") ||
+                       strstr(shellopts, "nounset")));
+    for (size_t i = 0; i < sizeof(chrome_tools) / sizeof(*chrome_tools); ++i) {
+        char key[64];
+        snprintf(key, sizeof(key), "BASH_FUNC_%s%%%%", chrome_tools[i]);
+        if (getenv(key))
+            scan->chrome_shell_override = true;
+    }
+    const char *part = scan->environment[ENV_PATH];
+    while (part && *part == '/') {
+        const char *end = strchr(part, ':');
+        part = end ? end + 1 : NULL;
+    }
+    if (!part)
+        return true;
+    /* Pin "." directly. Resolving its absolute name belongs to the worker. */
+    scan->cwd_fd = open_retry(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    return scan->cwd_fd >= 0 || !resource_error(errno);
 }
 
 ArgResult arg_registry_begin(ArgRegistry *registry, ArgRegistryScan **out)
@@ -2160,10 +2495,11 @@ ArgResult arg_registry_collect(ArgRegistryScan *scan, const ArgStateIo *io)
                                                ARG_REGISTRY_ROOT_FAILED;
         return ARG_FAILED;
     }
-    if (fstat(discovery.root_fd, &discovery.root_stat) < 0) {
+    if (fstat_retry(discovery.root_fd, &discovery.root_stat) < 0) {
+        int error = errno;
         close(discovery.root_fd);
         free(discovery.root_path);
-        scan->failure = ARG_REGISTRY_ROOT_FAILED;
+        scan->failure = resource_error(error) ? ARG_REGISTRY_RESOURCES : ARG_REGISTRY_ROOT_FAILED;
         return ARG_FAILED;
     }
 
@@ -2172,30 +2508,32 @@ ArgResult arg_registry_collect(ArgRegistryScan *scan, const ArgStateIo *io)
         find_program(&discovery, i, &search[i]);
     if (!scan->failure) {
         Runtime runtime = {0};
-        runtime.xterm = command_state(&discovery, "xterm", false, "/usr/bin/xterm",
-                                      &runtime.xterm_presence);
-        runtime.systemd_run = command_state(&discovery, "systemd-run", false,
-                                            "/usr/bin/systemd-run", NULL);
+        runtime.xterm = command_state(&discovery, "xterm", &runtime.xterm_presence);
+        runtime.systemd_run = command_state(&discovery, "systemd-run", NULL);
         if (!scan->failure)
             runtime.manager = manager_state(&discovery);
         if (!scan->failure)
             runtime.x11 = gui_state(&discovery, false);
         if (!scan->failure)
             runtime.wayland = gui_state(&discovery, true);
-        /* Retry changed selections once. Any new launcher can change the Node
-         * requirement. Check every surviving selection after that probe too. */
+        /* Retry changed selections once, including their launcher dependencies,
+         * before doing the final path and resource checks. */
         for (unsigned pass = 0; pass < 2 && !scan->failure; ++pass) {
             runtime.node = search[CODEX].selection.node ?
-                           command_state(&discovery, "node", true, NULL, NULL) :
+                           command_state(&discovery, "node", NULL) :
                            ARG_CHECK_UNKNOWN;
+            runtime.chrome_tools = search[CHROME].selection.chrome_wrapper ?
+                                   chrome_wrapper_tools(&discovery) : ARG_CHECK_UNKNOWN;
             bool replaced[PROGRAM_COUNT] = {0};
             bool retry = false;
             for (int i = 0; i < PROGRAM_COUNT && !scan->failure; ++i) {
-                if (search[i].selection.path &&
-                    !selection_matches(&discovery, i, &search[i])) {
-                    discard_replaced(&discovery, i, &search[i]);
-                    replaced[i] = true;
-                    retry = true;
+                if (search[i].selection.path) {
+                    ArgRegistryReason reason = selection_compare(&discovery, i, &search[i]);
+                    if (reason) {
+                        discard_selection(&discovery, i, &search[i], reason);
+                        replaced[i] = reason == ARG_REGISTRY_REPLACED;
+                        retry |= replaced[i];
+                    }
                 }
             }
             if (!retry || pass == 1)
@@ -2204,7 +2542,7 @@ ArgResult arg_registry_collect(ArgRegistryScan *scan, const ArgStateIo *io)
                 if (replaced[i])
                     find_program(&discovery, i, &search[i]);
         }
-        if (!scan->failure && !root_matches(&discovery, io) && !scan->failure)
+        if (!scan->failure && root_compare(&discovery, io) && !scan->failure)
             scan->failure = ARG_REGISTRY_ROOT_FAILED;
         if (!scan->failure) {
             for (int i = 0; i < PROGRAM_COUNT; ++i)
