@@ -2,6 +2,7 @@
 
 #include "controller.h"
 #include "resource_controller.h"
+#include "cgroup_manager_internal.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -104,6 +105,11 @@ static void check_exit(ArgCgroupManager *manager, Completion *done)
     ArgCgroupUnit parent;
     ArgCgroupError error;
     ArgCgroupResult status = arg_cgroup_observe(manager, "arg.slice", &parent, &error);
+    if (status == ARG_CGROUP_MISSING) {
+        status = arg_cgroup_confirm_absence(manager, &error);
+        if (status == ARG_CGROUP_OK)
+            return;
+    }
     if (status != ARG_CGROUP_OK) {
         done->status = cgroup_status(status);
         format_cgroup_error(done->detail, sizeof done->detail, "Cannot verify arg.slice",
@@ -164,7 +170,7 @@ static void *backend(void *context)
             done.status = arg_resource_create(manager, controller->state, &resource);
             if (done.status != ARG_OK) {
                 snprintf(done.detail, sizeof done.detail,
-                         "Cannot open cgroup v2 or load the stored CPUWeight policy (result %d)",
+                         "Cannot open cgroup v2 or load CPUWeight policy and recovery state (result %d)",
                          done.status);
                 break;
             }
@@ -260,18 +266,6 @@ static ArgWeightSliceView slice_view(const ArgPolicySliceResult *slice, uint64_t
     return view;
 }
 
-static bool policy_may_have_unobserved_write(const ArgPolicyResult *policy)
-{
-    /* The policy's settlement pass reports an outstanding weight write as
-     * RETRY/EINPROGRESS, including a repair of the parent slice. A generic
-     * preparation failure can also be a lost or malformed start reply. */
-    ArgCgroupResult preparation = policy->preparation_error.result;
-    return preparation == ARG_CGROUP_RETRY || preparation == ARG_CGROUP_IO ||
-           preparation == ARG_CGROUP_BAD_DATA || policy->agent.update_requested ||
-           policy->app.update_requested || policy->agent.rollback_requested ||
-           policy->app.rollback_requested;
-}
-
 static void publish_policy(ArgController *controller, const Completion *done)
 {
     static const ArgWeightMode modes[] = {
@@ -299,8 +293,7 @@ static void publish_policy(ArgController *controller, const Completion *done)
     };
     arg_resource_log_result(policy, controller->log);
     controller->policy_pending = done->status == ARG_BUSY;
-    controller->policy_blocks_exit = controller->policy_pending &&
-                                     policy_may_have_unobserved_write(policy);
+    controller->policy_blocks_exit = policy->mutation_pending;
     if (controller->policy_pending && clock_gettime(CLOCK_MONOTONIC, &controller->retry_at) == 0)
         ++controller->retry_at.tv_sec;
 
@@ -454,7 +447,13 @@ static const ArgTuiSnapshot *get_snapshot(const void *context)
 static bool valid_install_target(ArgInstallTarget target)
 {
     switch (target.kind) {
-    case ARG_INSTALL_TARGET_PROGRAM: return target.data.program && *target.data.program;
+    case ARG_INSTALL_TARGET_PROGRAM:
+        if (!target.data.program)
+            return false;
+        for (size_t i = 0; i < sizeof programs / sizeof *programs; ++i)
+            if (strcmp(target.data.program, programs[i].id) == 0)
+                return true;
+        return false;
     case ARG_INSTALL_TARGET_DEPENDENCY: return target.data.dependency == ARG_DEPENDENCY_XTERM;
     }
     return false;
@@ -523,8 +522,12 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
                 request->data.install.target.kind == ARG_INSTALL_TARGET_PROGRAM) ?
                ARG_UNSUPPORTED : ARG_INVALID;
     case ARG_CTL_INSTALL_SELECTION:
-        return request->data.selection.targets && request->data.selection.count ?
-               ARG_UNSUPPORTED : ARG_INVALID;
+        if (!request->data.selection.targets || !request->data.selection.count)
+            return ARG_INVALID;
+        for (size_t i = 0; i < request->data.selection.count; ++i)
+            if (!valid_install_target(request->data.selection.targets[i]))
+                return ARG_INVALID;
+        return ARG_UNSUPPORTED;
     case ARG_CTL_RETRY_SETUP:
         return request->data.retry_id ? ARG_UNSUPPORTED : ARG_INVALID;
     case ARG_CTL_INSTALL_ALL:

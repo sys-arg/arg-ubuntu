@@ -24,6 +24,7 @@ static sem_t applying, resume_apply;
 static int lock_fd;
 static bool lock_busy, occupied, query_fails, monitor_fails;
 static bool foreign_slice;
+static bool missing_slice, confirmed_absence;
 static bool policy_read_fails;
 static unsigned prepares;
 
@@ -83,8 +84,22 @@ ArgCgroupResult __wrap_arg_cgroup_observe(ArgCgroupManager *value, const char *n
         *error = (ArgCgroupError){ARG_CGROUP_RETRY, ETIMEDOUT, "fixture observation timed out"};
         return error->result;
     }
+    if (missing_slice) {
+        *error = (ArgCgroupError){ARG_CGROUP_MISSING, ENOENT, "fixture observation missing"};
+        return error->result;
+    }
     *unit = (ArgCgroupUnit){.owned = !foreign_slice};
     return ARG_CGROUP_OK;
+}
+
+ArgCgroupResult __wrap_arg_cgroup_confirm_absence(ArgCgroupManager *value, ArgCgroupError *error)
+{
+    assert_owner();
+    assert(value == &manager && missing_slice);
+    if (confirmed_absence)
+        return ARG_CGROUP_OK;
+    *error = (ArgCgroupError){ARG_CGROUP_RETRY, EBUSY, "fixture cgroup still exists"};
+    return error->result;
 }
 
 ArgCgroupResult __wrap_arg_cgroup_sample(ArgCgroupManager *value, const ArgCgroupUnit *unit,
@@ -140,6 +155,7 @@ ArgResult __wrap_arg_resource_prepare(ArgResourceController *value)
         return ARG_OK;
     }
     value->result.verification = ARG_POLICY_MISMATCH;
+    value->result.mutation_pending = false;
     value->result.agent = (ArgPolicySliceResult){
         .known = true, .applied = 100, .previous_known = true, .previous = 100,
         .update_requested = true, .rollback_requested = true, .rollback_verified = true,
@@ -159,7 +175,7 @@ ArgResult __wrap_arg_resource_apply(ArgResourceController *value, ArgPolicySelec
         value->result = (ArgPolicyResult){
             .desired_selection = selection,
             .verification = ARG_POLICY_PENDING,
-            .agent.read_error = {ARG_CGROUP_DENIED, EACCES, "fixture cpu.weight read denied"},
+            .preparation_error = {ARG_CGROUP_IO, EIO, "fixture read-only preparation failed"},
         };
         assert(arg_policy_weights(selection, &value->result.desired) == ARG_OK);
         return ARG_BUSY;
@@ -173,6 +189,7 @@ ArgResult __wrap_arg_resource_apply(ArgResourceController *value, ArgPolicySelec
     assert(arg_policy_weights(selection, &value->result.desired) == ARG_OK);
     value->result.desired_selection = selection;
     value->result.verification = ARG_POLICY_PENDING;
+    value->result.mutation_pending = true;
     value->result.agent = (ArgPolicySliceResult){
         .known = true, .applied = 255, .update_requested = true,
         .rollback_requested = true,
@@ -272,7 +289,7 @@ static void test_exit_after_policy_read_failure(ArgActivityLog *log)
         pause_poll();
     } while (view->weight_request.state == ARG_REQUEST_PENDING);
     assert(view->weight_request.state == ARG_REQUEST_FAILED);
-    assert(strstr(view->weight_request.error.detail, "cpu.weight read denied"));
+    assert(strstr(view->weight_request.error.detail, "read-only preparation failed"));
     assert(view->weight.verification == ARG_WEIGHT_PENDING);
     reject(&tui, weight, ARG_BUSY);
 
@@ -330,6 +347,19 @@ int main(void)
             .data.command = {.type = ARG_COMMAND_RUN, .data.program = "codex"}}, ARG_UNSUPPORTED);
     reject(&tui, (ArgControllerRequest){.kind = ARG_CTL_INSTALL_ONE,
             .data.install.target.data.program = "codex"}, ARG_UNSUPPORTED);
+    ArgInstallTarget targets[] = {
+        {.kind = ARG_INSTALL_TARGET_PROGRAM, .data.program = "codex"},
+        {.kind = ARG_INSTALL_TARGET_DEPENDENCY, .data.dependency = ARG_DEPENDENCY_XTERM},
+    };
+    ArgControllerRequest install = {.kind = ARG_CTL_INSTALL_SELECTION,
+                                    .data.selection = {targets, 2}};
+    reject(&tui, install, ARG_UNSUPPORTED);
+    targets[1].data.dependency = (ArgDependencyId)42;
+    reject(&tui, install, ARG_INVALID);
+    targets[1].kind = (ArgInstallTargetKind)42;
+    reject(&tui, install, ARG_INVALID);
+    targets[1] = (ArgInstallTarget){.kind = ARG_INSTALL_TARGET_PROGRAM, .data.program = "unknown"};
+    reject(&tui, install, ARG_INVALID);
     reject(&tui, (ArgControllerRequest){.kind = ARG_CTL_INSTALL_ALL}, ARG_UNSUPPORTED);
     reject(&tui, (ArgControllerRequest){.kind = ARG_CTL_RETRY_SETUP, .data.retry_id = 7},
            ARG_UNSUPPORTED);
@@ -408,7 +438,17 @@ int main(void)
     assert(view->exit.request.state == ARG_REQUEST_FAILED && !view->exit.all_programs_stopped);
 
     occupied = false;
+    missing_slice = true;
     assert(tui.submit(tui.context, &exit, &id) == ARG_OK && id == 5);
+    do {
+        view = advance(&tui);
+        pause_poll();
+    } while (view->exit.request.state == ARG_REQUEST_PENDING);
+    assert(view->exit.request.state == ARG_REQUEST_FAILED && !view->exit.may_close_tui);
+    assert(strstr(view->exit.request.error.detail, "cgroup still exists"));
+
+    confirmed_absence = true;
+    assert(tui.submit(tui.context, &exit, &id) == ARG_OK && id == 6);
     do {
         view = advance(&tui);
         pause_poll();
@@ -418,6 +458,7 @@ int main(void)
 
     arg_controller_destroy(controller);
     assert(fcntl(lock_fd, F_GETFD) == -1 && errno == EBADF);
+    missing_slice = false;
     test_exit_with_foreign_slice(log);
     test_exit_after_policy_read_failure(log);
     arg_log_destroy(log);

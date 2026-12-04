@@ -41,7 +41,7 @@ tests/.build/test_monitor: tests/.build/monitor.o tests/.build/metrics.o
 CONTROLLER_TEST_MODULES := controller cgroup_manager resource_controller policy_manager logger
 CONTROLLER_TEST_OBJECTS := $(CONTROLLER_TEST_MODULES:%=tests/.build/%.o)
 CONTROLLER_TEST_WRAPS := arg_state_io_open arg_state_io_close arg_state_lock \
-	arg_cgroup_open arg_cgroup_close arg_cgroup_observe arg_cgroup_sample \
+	arg_cgroup_open arg_cgroup_close arg_cgroup_observe arg_cgroup_sample arg_cgroup_confirm_absence \
 	arg_resource_create arg_resource_destroy arg_resource_apply arg_resource_prepare \
 	arg_resource_get arg_monitor_sample
 tests/.build/test_controller: $(CONTROLLER_TEST_OBJECTS) tests/.build/state_io.o \

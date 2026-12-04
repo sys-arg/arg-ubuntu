@@ -2,6 +2,7 @@
 
 #include "resource_controller.h"
 #include "cgroup_manager_internal.h"
+#include "state_io_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +18,7 @@ struct ArgResourceController {
     ArgCgroupManager *manager;
     const ArgStateIo *state;
     int root;
+    int recovery;
     bool pending_update;
     struct {
         bool active;
@@ -27,6 +29,72 @@ struct ArgResourceController {
 };
 
 static const char *const slices[] = { "arg-agent.slice", "arg-app.slice", "arg.slice" };
+static const char *const records[] = {
+    "cpuweight-agent-v1.pending", "cpuweight-app-v1.pending", "cpuweight-parent-v1.pending",
+};
+
+/* Local, same-boot format. The file name identifies the slice. A version
+ * marker, exact length and identity checks reject incomplete or invalid data. */
+#define WEIGHT_RECORD_MAGIC UINT64_C(0x4152474350550001)
+typedef struct {
+    uint64_t magic, device, inode, target;
+    unsigned char invocation[16];
+    char path[ARG_CGROUP_PATH_MAX];
+} WeightRecord;
+
+static bool load_recovery(ArgResourceController *controller)
+{
+    for (size_t i = 0; i < 3; ++i) {
+        int fd;
+        ArgResult result = arg_state_read_at(controller->recovery, records[i], &fd);
+        if (result == ARG_UNAVAILABLE)
+            continue;
+        if (result != ARG_OK)
+            return false;
+
+        WeightRecord record = {0};
+        unsigned char extra;
+        size_t received = 0;
+        ssize_t count;
+        do {
+            bool full = received == sizeof record;
+            count = read(fd, full ? &extra : (unsigned char *)&record + received,
+                         full ? 1 : sizeof record - received);
+            if (full && count >= 0)
+                break;
+            if (count > 0)
+                received += (size_t)count;
+        } while (count > 0 || (count < 0 && errno == EINTR));
+        close(fd);
+
+        static const unsigned char zero_id[16];
+        if (count != 0 || received != sizeof record || record.magic != WEIGHT_RECORD_MAGIC ||
+            record.target < 1 || record.target > 10000 || record.path[0] != '/' ||
+            !memchr(record.path, 0, sizeof record.path) ||
+            memcmp(record.invocation, zero_id, sizeof zero_id) == 0 ||
+            record.device != (uint64_t)(dev_t)record.device ||
+            record.inode != (uint64_t)(ino_t)record.inode)
+            return false;
+        ArgCgroupUnit *unit = &controller->unsettled[i].unit;
+        unit->owned = true;
+        unit->device = (dev_t)record.device;
+        unit->inode = (ino_t)record.inode;
+        memcpy(unit->invocation_id, record.invocation, sizeof unit->invocation_id);
+        memcpy(unit->control_group, record.path, sizeof unit->control_group);
+        controller->unsettled[i].target = record.target;
+        controller->unsettled[i].active = true;
+        controller->pending_update = true;
+    }
+    return true;
+}
+
+static bool clear_recovery(ArgResourceController *controller, size_t index)
+{
+    if (unlinkat(controller->recovery, records[index], 0) != 0)
+        return false;
+    controller->unsettled[index].active = false;
+    return true;
+}
 
 static ArgCgroupResult failure(ArgCgroupError *error, ArgCgroupResult result,
                                int number, const char *message)
@@ -143,8 +211,9 @@ static bool settle_weight(ArgResourceController *controller, size_t index,
     if (read_weight(controller, slices[index], &controller->unsettled[index].unit,
                     &current, value) &&
         value->applied == controller->unsettled[index].target) {
-        controller->unsettled[index].active = false;
-        return true;
+        if (clear_recovery(controller, index))
+            return true;
+        failure(&value->read_error, ARG_CGROUP_IO, errno, "Cannot clear CPUWeight recovery record");
     }
     return false;
 }
@@ -172,13 +241,23 @@ static void request_weight(ArgResourceController *controller, size_t index,
         failure(error, ARG_CGROUP_RETRY, EINPROGRESS, "Weight request already outstanding");
         return;
     }
+    WeightRecord record = {.magic = WEIGHT_RECORD_MAGIC, .device = unit->device,
+                           .inode = unit->inode, .target = target};
+    memcpy(record.invocation, unit->invocation_id, sizeof record.invocation);
+    strcpy(record.path, unit->control_group);
+    if (arg_state_write_at(controller->recovery, records[index], &record, sizeof record) != ARG_OK) {
+        failure(error, ARG_CGROUP_IO, errno, "Cannot store CPUWeight recovery record");
+        return;
+    }
+    controller->unsettled[index].active = true;
+    controller->unsettled[index].unit = *unit;
+    controller->unsettled[index].target = target;
     bool may_have_sent;
     arg_cgroup_set_weight_tracked(controller->manager, unit, target, &may_have_sent, error);
-    if (may_have_sent && error->result == ARG_CGROUP_RETRY) {
-        controller->unsettled[index].active = true;
-        controller->unsettled[index].unit = *unit;
-        controller->unsettled[index].target = target;
-    }
+    /* Without a mutation, the record has no target to wait for. Even a
+     * positive reply otherwise leaves the record until kernel observation. */
+    if (!may_have_sent && !clear_recovery(controller, index))
+        failure(error, ARG_CGROUP_IO, errno, "Cannot clear CPUWeight recovery record");
 }
 
 /* ensure_slices may stop at the first absent CPU interface. Repair only the
@@ -251,6 +330,7 @@ ArgResult arg_resource_create(ArgCgroupManager *manager, const ArgStateIo *state
     if (!controller) {
         return ARG_FAILED;
     }
+    controller->recovery = -1;
     controller->root = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct statfs filesystem;
     if (controller->root < 0 || fstatfs(controller->root, &filesystem) < 0 ||
@@ -262,6 +342,11 @@ ArgResult arg_resource_create(ArgCgroupManager *manager, const ArgStateIo *state
     if (result != ARG_OK) {
         arg_resource_destroy(controller);
         return result;
+    }
+    controller->recovery = arg_state_runtime_open();
+    if (controller->recovery < 0 || !load_recovery(controller)) {
+        arg_resource_destroy(controller);
+        return ARG_FAILED;
     }
     controller->manager = manager;
     controller->state = state;
@@ -277,6 +362,8 @@ void arg_resource_destroy(ArgResourceController *controller)
         if (controller->root >= 0) {
             close(controller->root);
         }
+        if (controller->recovery >= 0)
+            close(controller->recovery);
         free(controller);
     }
 }
@@ -287,6 +374,10 @@ ArgResult arg_resource_get(const ArgResourceController *controller, ArgPolicyRes
         return ARG_INVALID;
     }
     *out = controller->result;
+    out->mutation_pending = arg_cgroup_slice_start_pending(controller->manager) ||
+                            controller->unsettled[0].active ||
+                            controller->unsettled[1].active ||
+                            controller->unsettled[2].active;
     return ARG_OK;
 }
 
@@ -443,7 +534,7 @@ ArgResult arg_resource_apply(ArgResourceController *controller,
     if (!controller || arg_policy_weights(selection, &weights) != ARG_OK) {
         return ARG_INVALID;
     }
-    if (controller->pending_update) {
+    if (controller->pending_update || arg_cgroup_slice_start_pending(controller->manager)) {
         return ARG_BUSY;
     }
     ArgResult result = arg_policy_save(controller->state, selection);
