@@ -1064,6 +1064,78 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
     return arg_cgroup_set_weight_tracked(manager, expected, weight, &sent, error);
 }
 
+static ArgCgroupResult attach_identity(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, bool owned, ArgCgroupError *error)
+{
+    if (!expected || !memchr(expected->name, 0, sizeof expected->name) ||
+        !memchr(expected->control_group, 0, sizeof expected->control_group))
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Attach Unit snapshot");
+    ArgCgroupUnit current;
+    ArgCgroupResult result = arg_cgroup_observe(manager, expected->name, &current, error);
+    if (result != ARG_CGROUP_OK) return result;
+    if (strcmp(current.active_state, "active") || !current.transient || current.delegate ||
+        expected->delegate || !expected->transient ||
+        (owned && (!expected->owned || !current.owned)) ||
+        strcmp(expected->control_group, current.control_group) ||
+        memcmp(expected->invocation_id, current.invocation_id, 16) ||
+        expected->device != current.device || expected->inode != current.inode)
+        return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Attach Unit identity changed");
+    return ARG_CGROUP_OK;
+}
+
+ArgCgroupResult arg_cgroup_attach_one(ArgCgroupManager *manager,
+    const ArgCgroupUnit *destination, const ArgCgroupUnit *source, pid_t pid,
+    bool (*guard)(void *), void *context, bool *may_have_sent, ArgCgroupError *error)
+{
+    if (may_have_sent) *may_have_sent = false;
+    if (!error) return ARG_CGROUP_INVALID;
+    if (!manager || !destination || !source || !guard || !may_have_sent || pid <= 0 ||
+        !memchr(destination->name, 0, sizeof destination->name) ||
+        !unit_interface(destination->name) ||
+        strcmp(unit_interface(destination->name), "org.freedesktop.systemd1.Scope"))
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Attach destination/PID/guard");
+    ArgCgroupResult result = controller_outside(manager, error);
+    if (result == ARG_CGROUP_OK) result = attach_identity(manager, destination, true, error);
+    if (result == ARG_CGROUP_OK) result = attach_identity(manager, source, false, error);
+    if (result != ARG_CGROUP_OK) return result;
+    /* systemd 255 AttachProcessesToUnit requires Delegate=yes, while ARG's
+     * owned scopes deliberately remain non-delegated. Use the cgroup-v2
+     * migration interface with EXISTING ordinary-user permissions. Never
+     * chmod/chown, change delegation, or retry through elevated privileges.
+     * The directory/file descriptors pin the observed kernel destination. */
+    FILE *directory = NULL;
+    result = open_file(manager->root_fd, destination->control_group, ".", &directory);
+    if (result != ARG_CGROUP_OK) return report(error, result, errno, "Attach directory");
+    struct stat pinned;
+    if (fstat(fileno(directory), &pinned) < 0 || pinned.st_dev != destination->device ||
+        pinned.st_ino != destination->inode) {
+        fclose(directory);
+        return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Attach directory identity changed");
+    }
+    int fd = open_at(fileno(directory), "cgroup.procs", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        int saved = errno;
+        fclose(directory);
+        return report(error, io_result(saved), saved, "Attach cgroup.procs access");
+    }
+    if (!guard(context)) {
+        close(fd); fclose(directory);
+        return report(error, ARG_CGROUP_RETRY, ESTALE, "Attach tracker/PID guard failed");
+    }
+    char command[32];
+    int length = snprintf(command, sizeof command, "%ld\n", (long)pid);
+    *may_have_sent = true;
+    ssize_t written = write(fd, command, (size_t)length);
+    int saved = errno;
+    close(fd); fclose(directory);
+    /* Never write the remainder of a partial PID or blindly repeat EINTR.
+     * A failed/uncertain write must be resolved by observing membership. */
+    result = written < 0 ? report(error, io_result(saved), saved, "Attach cgroup.procs write") :
+        written != length ? report(error, ARG_CGROUP_IO, EIO, "Partial cgroup.procs write") :
+        report(error, ARG_CGROUP_OK, 0, "PID migration written; membership verification required");
+    return result;
+}
+
 ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
     const ArgCgroupUnit *expected, uint64_t weight, bool *may_have_sent,
     ArgCgroupError *error)

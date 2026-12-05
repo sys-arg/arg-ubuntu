@@ -14,6 +14,10 @@ test: test-c test-pty
 # This standalone fixture test compiles the module in its test translation unit.
 tests/.build/test_cgroup_manager: CPPFLAGS += $(shell pkg-config --cflags libsystemd)
 tests/.build/test_cgroup_manager: LDLIBS += $(shell pkg-config --libs libsystemd)
+tests/.build/test_cgroup_manager: LDFLAGS += -Wl,--wrap=write
+
+tests/.build/test_app_scope: src/app_scope.c include/app_scope.h src/cgroup_manager_internal.h
+tests/.build/test_app_scope: LDFLAGS += -Wl,--wrap=open,--wrap=syscall
 
 test-c: $(C_TESTS)
 	@set -e; for test in $(C_TESTS); do echo "$$test"; "$$test"; done
@@ -61,3 +65,9 @@ tests/.build/application_registry.o: src/application_registry.c tests/Makefile |
 	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
 
 -include tests/.build/application_registry.d
+
+# Opt-in #17 + #20 integration tree only. Base dev does not yet contain #17;
+# see verify_app_scope.c. This helper is never part of automatic test-c.
+APP_SCOPE_VERIFY_SOURCES := src/app_scope.c src/process_manager.c src/session_manager.c src/application_registry.c src/cgroup_manager.c src/resource_controller.c src/state_io.c src/policy_manager.c src/logger.c
+tests/.build/verify_app_scope: tests/verify_app_scope.c $(APP_SCOPE_VERIFY_SOURCES) $(wildcard include/*.h) src/cgroup_manager_internal.h | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude $(shell pkg-config --cflags libsystemd json-c) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) $(shell pkg-config --libs libsystemd json-c) -pthread -o $@
