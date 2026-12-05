@@ -582,6 +582,7 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
                                                 &may_have_sent, &error), &error);
     assert(!may_have_sent);
     ArgResourceController policy = { .manager = manager, .root = manager->root_fd,
+                                    .recovery = manager->root_fd,
                                     .result.desired = {100, 100} };
     request_weight(&policy, 0, &scope, 555, &error);
     assert(error.result == ARG_CGROUP_RETRY && !policy.unsettled[0].active);
@@ -598,6 +599,7 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
     }
     state->repair_then_remove = true;
     ArgResourceController repair = { .manager = manager, .root = manager->root_fd,
+                                    .recovery = manager->root_fd,
                                     .result.desired = {325, 175} };
     assert(arg_resource_prepare(&repair) == ARG_BUSY);
     assert(repair.unsettled[0].active && !state->units[1].exists);
@@ -642,9 +644,11 @@ static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
     ArgWeights weights = { .agent = 350, .app = 650 };
     assert_timeout(arg_cgroup_ensure_slices(manager, 100, weights, &error), &error);
     assert(state->starts == starts + 1 && state->units[2].exists);
+    assert(arg_cgroup_slice_start_pending(manager));
     state->omit_start_reply = false;
     assert(arg_cgroup_ensure_slices(manager, 100, weights, &error) == ARG_CGROUP_OK);
     assert(state->starts == starts + 1);
+    assert(!arg_cgroup_slice_start_pending(manager));
 
     state->disconnect = true;
     assert(arg_cgroup_observe(manager, scope.name, &unchanged, &error) ==
@@ -724,6 +728,14 @@ static void test_manager(void)
     assert(sd_bus_start(manager.bus) >= 0);
 
     ArgCgroupError error;
+    assert(arg_cgroup_confirm_absence(&manager, &error) == ARG_CGROUP_RETRY);
+    assert(renameat(base, "arg.slice", base, "saved.slice") == 0);
+    assert(arg_cgroup_confirm_absence(&manager, &error) == ARG_CGROUP_OK);
+    assert(renameat(base, "saved.slice", base, "arg.slice") == 0);
+    strcpy(manager.base, "/missing-manager");
+    assert(arg_cgroup_confirm_absence(&manager, &error) == ARG_CGROUP_MISSING);
+    strcpy(manager.base, "/manager");
+    assert(state->starts == 0 && state->stops == 0 && state->sets == 0);
     ArgWeights weights = { .agent = 350, .app = 650 };
     ArgCgroupResult result = arg_cgroup_ensure_slices(&manager, 100, weights, &error);
     if (result != ARG_CGROUP_OK) {
@@ -733,6 +745,7 @@ static void test_manager(void)
            state->requested_weight == weights.app);
     assert(arg_cgroup_ensure_slices(&manager, 100, weights, &error) == ARG_CGROUP_OK);
     assert(state->starts == 3);
+    assert(arg_cgroup_confirm_absence(&manager, &error) == ARG_CGROUP_RETRY);
     state->units[3].exists = true;
 
     ArgCgroupUnit scope = {0};

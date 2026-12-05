@@ -34,6 +34,7 @@ typedef struct {
     ArgCgroupError preparation_error;
     bool cpu_available_known;
     bool cpu_available;
+    bool mutation_pending; /* Backend issued a weight write or slice start still being verified. */
 } ArgPolicyResult;
 
 typedef struct ArgResourceController ArgResourceController;
