@@ -16,11 +16,16 @@
 
 ## 준비 및 증거 수집
 
-저장소 루트에서 실행한다. 임시 기록 디렉터리와 XDG 상태 디렉터리는 검증 세션별로 만든다. 실행할 제품의 커밋과 작업 트리를 기록하고 그 체크아웃에서 직접 빌드한다. 보조 터미널에서도 동일 체크아웃과 기록 디렉터리를 사용한다.
+저장소 루트의 검증 전용 Bash에서 실행한다. 같은 Linux 계정에 다른 ARG 세션, 통합 테스트 또는 #24 성능 측정이 없는지 작업자와 확인한 뒤 진행한다. 실행할 제품의 커밋과 작업 트리를 기록하고 해당 체크아웃에서 직접 빌드한다. 보조 터미널에서 제품을 다시 실행하는 CONTROLLER 검증을 할 때도 같은 디렉터리와 XDG 값을 명시한다.
 
 ```bash
-work=$(mktemp -d)
+umask 077
+work=$(mktemp -d /tmp/arg-acceptance.XXXXXXXX) || exit 1
+work_inode=$(stat -Lc '%d:%i' -- "$work") || exit 1
+mkdir -- "$work/state" "$work/data" "$work/config" "$work/profiles" || exit 1
 export XDG_STATE_HOME="$work/state"
+export XDG_DATA_HOME="$work/data"
+export XDG_CONFIG_HOME="$work/config"
 git rev-parse HEAD
 git status --short --branch
 tests/integration/check_environment.sh >"$work/environment.txt"
@@ -31,10 +36,12 @@ printf 'baseline_status=%s\n' "$?"
 cat "$work/baseline.txt"
 ```
 
-- 환경 점검의 반환값 `0`은 도구가 확인한 전제 조건을 충족했다는 뜻이다. `1`이면 항목별 영향과 함께 확인 가능한 단계만 진행한다. PATH 탐색은 환경 정보로 기록하며 Ready는 제품에서 확인한다. 화면 변수 설정과 창 표시는 각각 기록한다.
-- 기존 Controller 잠금이나 ARG Unit·프로세스가 보이면 제품 실행을 보류하고 해당 계정의 사용 상황을 확인한다. 임시 XDG 상태를 사용해도 같은 UID의 User Manager와 Controller 잠금은 공유된다. 발표용 앱 프로필은 실행 모듈에서 제공하는 격리 경로를 확인한다. 개발 중인 Codex 세션과 실제 사용자 프로필은 시험 대상에서 제외한다.
+- 환경 점검 `0`은 도구가 확인한 전제 조건을 충족했다는 뜻이다. `1`이면 항목별 영향과 함께 실행 가능한 단계만 진행한다. `systemctl --user` 조회와 `sd_bus_open_user()` 진단 결과를 각각 기록한다. 진단은 기존 GCC·`pkg-config`·`libsystemd`로 임시 바이너리를 빌드하고 제한 시간 안에 실행한 뒤 지운다. 진단 준비·빌드·실행·정리 실패는 `1`이다. [진단 재현 명령](PR49.md)
+- Agent는 `systemd-run`, PATH에서 확인한 실행 가능한 일반 파일 xterm과 `DISPLAY`가 가리키는 X11/XWayland 연결이 필요하다. 환경 점검은 Registry와 같은 `/usr/bin/xdpyinfo`로 연결을 조회한다. App은 X11/XWayland 연결 또는 Wayland 소켓 후보를 기록한다. PATH의 후보·해석 경로와 출처 표시는 탐색 참고값이다. 실제 창 표시·Running은 RUN에서, Ready는 제품 Registry에서 판정한다.
+- `XDG_STATE_HOME`은 ARG 상태를, `XDG_DATA_HOME`은 관리 앱 루트(`$XDG_DATA_HOME/arg/apps`)를 시험 디렉터리에 둔다. `XDG_CONFIG_HOME`의 격리 효과는 프로그램의 지원 여부를 확인한다. 같은 UID에서는 User Manager, `XDG_RUNTIME_DIR`와 `/run/user/<UID>/arg/controller.lock`이 공유된다. 기존 Controller 잠금, ARG Unit 또는 `arg` 프로세스가 보이면 제품 실행을 보류하고 사용 상황을 확인한다.
+- RUN 전 발표 프로그램별로 병합된 실행 모듈과 프로그램 자체가 지원하는 프로필·설정 경로를 확인해 `$work/profiles` 아래 새 프로필 또는 별도 시험 계정으로 실행한다. 실제 프로필과 로그인·사용자 데이터를 공유하지 않는지 확인하고, 격리 계약이나 실행 백엔드가 없으면 해당 사례를 `BLOCKED`로 기록한다. 개발 중인 AI 세션과 기존 앱은 시험 대상에서 제외한다. [#17 독립 실행](https://github.com/sys-arg/arg-ubuntu/issues/17)
 - 수집기 기본 실행은 ARG 이름의 Unit 인벤토리와 관측된 기본 slice를 읽는다. 인벤토리가 비어 있으면 `none listed; no managed integration evidence`를 기록한다. 개별 scope의 이름은 Controller의 확정 경로에서 얻어 `--unit`으로 지정한다. `--pid`와 `--external-pid`는 관측 대상에 붙이는 표지이며 소유권은 제품에서 확인한다.
-- 수집기 반환값 `0`은 조회 성공을 뜻한다. `1`은 조회 실패, 확인할 수 없는 경로 또는 누락된 관측값을 포함하고 `2`는 입력 오류다. 빈 `cgroup.procs`는 `<empty>`로 출력된다. 사라진 scope와 PID의 조회 실패는 다른 생명주기 관측값과 함께 판정한다. Unit과 PID는 순차 읽기이므로 상태가 움직이는 구간에서는 재수집한다.
+- 수집기 반환값 `0`은 요청된 조회와 출력의 성공을 뜻한다. `1`은 조회·출력 실패 또는 누락된 관측값을, `2`는 인자 오류나 일반 사용자 조건 위반을 뜻한다. 빈 `cgroup.procs`는 `<empty>`로 출력된다. 사라진 scope와 PID의 조회 실패는 다른 생명주기 관측값과 함께 판정한다. Unit과 PID는 순차 읽기이므로 상태가 움직이는 구간에서는 재수집한다.
 
 RUN 이후 보조 터미널에서 다음 명령을 실행한다. 변수에는 해당 실행에서 확인한 Unit 이름과 실제 메인 PID를 입력한다. 외부 비교 프로세스가 있으면 `--external-pid "$external_pid"`를 추가한다. `>...`는 검증자가 임시 기록을 보관하기 위한 셸 리다이렉션이다.
 
@@ -44,6 +51,19 @@ tests/integration/collect_evidence.sh \
   --unit "$agent_scope" --unit "$app_scope" \
   --pid "$agent_pid" --pid "$app_pid" >"$work/running.txt"
 printf 'collector_status=%s\n' "$?"
+```
+
+## 시험 종료와 정리
+
+시험 전 기록한 인벤토리와 시험 인스턴스 ID·PID/start time·Unit을 대조한다. ARG가 만든 시험 인스턴스만 제품의 Stop 또는 Stop All로 종료한다. 실제 메인 종료와 필요한 직접 자식 회수, scope 점유 해제 및 Unit 상태를 LIFE 절차로 확인한다. 락 검사와 Unit 목록을 다시 수집해 기존 Unit과 프로세스가 유지됐는지 비교한다. 이름만으로 PID 또는 Unit을 종료하거나 기존 Unit과 프로필을 정리하지 않는다. 조회나 소유권이 불확실하면 정리를 보류하고 증거 경로와 이유를 남긴다.
+
+시험 인스턴스가 회수되고 필요한 증거를 외부 공유용으로 별도 보관한 뒤, 최초 기록한 디렉터리의 소유자와 inode가 일치할 때만 해당 임시 디렉터리를 삭제한다. 다른 터미널에서 실행 중인 검증은 먼저 종료하고 검증 전용 Bash에서 아래 명령을 실행한다.
+
+```bash
+if [[ ${work:-} =~ ^/tmp/arg-acceptance\.[a-zA-Z0-9]{8}$ && -O $work && -d $work && ! -L $work ]] &&
+   actual_inode=$(stat -Lc '%d:%i' -- "$work") && [[ $actual_inode == "$work_inode" ]]; then
+  rm -r --one-file-system -- "$work"
+fi
 ```
 
 ## BUILD
@@ -156,6 +176,8 @@ tests/integration/check_environment.sh
 | DEMO | BLOCKED | 실제 MVP 백엔드 통합 필요 |
 
 2026-12-03 사전 준비에서 WSL2 Ubuntu 24.04.4 일반 사용자 세션, Linux `6.18.58.1-microsoft-standard-WSL2`, x86_64, systemd 255, CPU affinity `0-15` 및 cgroup v2를 확인했다. 환경 점검은 `0`을 반환했다. 수집기는 ARG Unit이 없는 상태에서 명시적으로 지정한 시험용 `sleep` PID의 `/non-systemd` 소속과 start time을 읽고 `0`을 반환했다. 없는 Unit과 PID는 `UNAVAILABLE`로 표시하고 `1`을 반환했다. 이 기록의 SHA는 위 준비 기준과 같으며 실제 제품 인수 결과는 표의 상태를 따른다.
+
+PR #49 리뷰 대응에서 최신 `dev`(`3340716fe1082f698357d6051c6af4fadcfc51aa`)를 커밋 없이 병합한 검증 대상의 클린 빌드, `./arg --help`, C 11개·PTY 24개를 다시 확인했다. WSL2의 두 D-Bus 조회 경로, 실제 X11 연결 및 시험 PID 조회도 확인했다. 제품 초기 화면과 통합 인수 항목은 위 표의 차단 조건을 따른다. 검증 대상과 실패 재현은 변경 기록에 있다. [PR #49 변경 기록](PR49.md)
 
 이후 각 실행의 결과는 다음 양식에 추가한다. 인증 정보와 개인 식별 정보를 가린 증거를 참조하고 제품 커밋은 빌드에 사용한 SHA를 적는다.
 
