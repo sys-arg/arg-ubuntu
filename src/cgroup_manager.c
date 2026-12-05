@@ -639,6 +639,78 @@ static ArgCgroupResult controller_outside(ArgCgroupManager *manager,
                   "Controller outside managed slice" : "Controller cgroup boundary");
 }
 
+static ArgCgroupResult ended_unit(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, ArgCgroupError *error)
+{
+    /* observe() can also return MISSING for a vanished kernel directory or
+     * parent. Only an explicit GetUnit/NoSuchUnit proves Unit removal. */
+    sd_bus_error bus_error = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    int r = get_unit(manager, expected->name, &bus_error, &reply);
+    bool absent = sd_bus_error_has_name(&bus_error, "org.freedesktop.systemd1.NoSuchUnit");
+    ArgCgroupResult lookup = r < 0 && !absent ? bus_result(error, r, &bus_error) : ARG_CGROUP_OK;
+    sd_bus_message_unref(reply); sd_bus_error_free(&bus_error);
+    if (lookup != ARG_CGROUP_OK) return lookup;
+    if (absent) return ARG_CGROUP_OK;
+    ArgCgroupUnit current;
+    ArgCgroupResult result = arg_cgroup_observe(manager, expected->name, &current, error);
+    if (result == ARG_CGROUP_MISSING)
+        return report(error, ARG_CGROUP_RETRY, ESTALE, "Scope Unit existence became uncertain");
+    if (result != ARG_CGROUP_OK) return result;
+    unsigned char zero[16] = {0};
+    if (!current.transient || current.delegate ||
+        strcmp(current.description, expected->description) || strcmp(current.slice, expected->slice) ||
+        (memcmp(expected->invocation_id, zero, 16) && memcmp(current.invocation_id, zero, 16) &&
+         memcmp(current.invocation_id, expected->invocation_id, 16)))
+        return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Ended scope identity changed");
+    if (strcmp(current.active_state, "inactive") && strcmp(current.active_state, "failed"))
+        return report(error, ARG_CGROUP_RETRY, EBUSY, "Scope Unit not inactive");
+    return ARG_CGROUP_OK;
+}
+
+ArgCgroupResult arg_cgroup_confirm_scope_end(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, ArgCgroupError *error)
+{
+    if (!error) return ARG_CGROUP_INVALID;
+    if (!manager || !expected || !memchr(expected->name, 0, sizeof expected->name) ||
+        !memchr(expected->slice, 0, sizeof expected->slice) ||
+        !memchr(expected->description, 0, sizeof expected->description) ||
+        !memchr(expected->control_group, 0, sizeof expected->control_group) ||
+        !unit_interface(expected->name) ||
+        strcmp(unit_interface(expected->name), "org.freedesktop.systemd1.Scope"))
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Registered scope required");
+    char description[256], path[ARG_CGROUP_PATH_MAX];
+    if (arg_cgroup_description(manager, expected->name, description, sizeof description) != ARG_CGROUP_OK ||
+        strcmp(description, expected->description) ||
+        expected_path(manager, expected->name, expected->slice, path) != ARG_CGROUP_OK ||
+        (expected->control_group[0] && strcmp(path, expected->control_group)))
+        return report(error, ARG_CGROUP_NOT_OWNED, EPERM, "Registered scope binding");
+    ArgCgroupResult result = ended_unit(manager, expected, error);
+    if (result != ARG_CGROUP_OK) return result;
+    FILE *directory = NULL;
+    result = open_file(manager->root_fd, path, ".", &directory);
+    if (result == ARG_CGROUP_OK) {
+        struct stat pinned;
+        bool same = fstat(fileno(directory), &pinned) == 0 &&
+            (!expected->inode || (pinned.st_dev == expected->device && pinned.st_ino == expected->inode));
+        fclose(directory);
+        if (!same) return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Ended cgroup replaced");
+        bool populated = true;
+        pid_t *pids = NULL; size_t count = 0;
+        result = arg_cgroup_read_populated(manager->root_fd, path, &populated);
+        if (result != ARG_CGROUP_OK) return report(error, result, errno, "Ended scope occupancy");
+        result = arg_cgroup_read_pids(manager->root_fd, path, &pids, &count);
+        free(pids);
+        if (result != ARG_CGROUP_OK) return report(error, result, errno, "Ended scope PIDs");
+        if (populated || count) return report(error, ARG_CGROUP_RETRY, EBUSY, "Scope remains occupied");
+    } else if (result != ARG_CGROUP_MISSING) {
+        return report(error, result, errno, "Ended scope kernel directory");
+    }
+    result = ended_unit(manager, expected, error);
+    if (result != ARG_CGROUP_OK) return result;
+    return report(error, ARG_CGROUP_OK, 0, "Inactive/removed Unit and empty/absent scope verified");
+}
+
 static ArgCgroupResult cpu_enabled(ArgCgroupManager *manager, const char *path,
                                    const char *name, ArgCgroupError *error)
 {

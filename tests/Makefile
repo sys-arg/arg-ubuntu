@@ -59,11 +59,19 @@ $(CONTROLLER_TEST_OBJECTS) tests/.build/metrics.o tests/.build/monitor.o: tests/
 -include $(CONTROLLER_TEST_OBJECTS:.o=.d) tests/.build/metrics.d tests/.build/monitor.d
 
 tests/.build/test_state_io: tests/.build/state_io.o
+tests/.build/test_state_manager: tests/.build/state_manager.o
+tests/.build/test_lifecycle_manager: tests/.build/state_manager.o
+tests/.build/test_lifecycle_manager: LDFLAGS += -Wl,--wrap=clock_gettime,--wrap=calloc
+tests/.build/test_lifecycle_manager: src/lifecycle_manager.c include/lifecycle_manager.h src/cgroup_manager_internal.h
 
 tests/.build/state_io.o: src/state_io.c tests/Makefile | tests/.build
 	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
 
+tests/.build/state_manager.o: src/state_manager.c include/state_manager.h tests/Makefile | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
+
 -include tests/.build/state_io.d
+-include tests/.build/state_manager.d
 
 tests/.build/test_application_registry: tests/.build/application_registry.o tests/.build/state_io.o
 tests/.build/test_application_registry: LDLIBS += $(shell pkg-config --libs libsystemd json-c) -pthread
@@ -76,3 +84,11 @@ tests/.build/application_registry.o: src/application_registry.c tests/Makefile |
 	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
 
 -include tests/.build/application_registry.d
+
+# Opt-in integration tree with #17 and #20 sources, not automatic test-c.
+tests/.build/lifecycle_window_script.h: tests/integration/close_lifecycle_window.py | tests/.build
+	$(PYTHON) -c 'import json,pathlib; print("static const char lifecycle_window_script[] = " + json.dumps(pathlib.Path("$<").read_text()) + ";")' > $@
+
+LIFECYCLE_VERIFY_SOURCES := src/lifecycle_manager.c src/state_manager.c src/app_scope.c src/process_manager.c src/session_manager.c src/application_registry.c src/cgroup_manager.c src/resource_controller.c src/state_io.c src/policy_manager.c src/logger.c
+tests/.build/verify_lifecycle: tests/verify_lifecycle.c $(LIFECYCLE_VERIFY_SOURCES) tests/.build/lifecycle_window_script.h $(wildcard include/*.h) src/cgroup_manager_internal.h | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude -Itests/.build $(shell pkg-config --cflags libsystemd json-c) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) $(shell pkg-config --libs libsystemd json-c) -pthread -o $@

@@ -464,6 +464,49 @@ static void assert_timeout(ArgCgroupResult result, const ArgCgroupError *error)
     assert(error->message[0]);
 }
 
+static void test_scope_end(ArgCgroupManager *manager, MockState *state,
+    const ArgCgroupUnit *scope)
+{
+    ArgCgroupError error;
+    unsigned starts = state->starts, stops = state->stops, sets = state->sets;
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_RETRY);
+    int fd = openat(manager->root_fd, scope->control_group + 1, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+    strcpy(state->units[3].active, "inactive");
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_OK);
+    write_fixture(fd, "cgroup.events", "populated 1\n");
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_RETRY);
+    write_fixture(fd, "cgroup.events", "populated 0\n");
+    write_fixture(fd, "cgroup.procs", "123\n");
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_RETRY);
+    write_fixture(fd, "cgroup.procs", "");
+    assert(fchmodat(fd, "cgroup.events", 0000, 0) == 0);
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_DENIED);
+    assert(fchmodat(fd, "cgroup.events", 0600, 0) == 0);
+    ++state->units[3].invocation[0];
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_NOT_OWNED);
+    --state->units[3].invocation[0];
+    state->units[3].exists = false;
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_OK);
+    assert(renameat(manager->root_fd, scope->control_group + 1, manager->root_fd, "retired-scope") == 0);
+    state->units[3].exists = true;
+    strcpy(state->units[3].active, "active");
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_RETRY);
+    state->units[3].exists = false;
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_OK);
+    assert(renameat(manager->root_fd, "retired-scope", manager->root_fd, scope->control_group + 1) == 0);
+    state->units[3].exists = true;
+    strcpy(state->units[3].active, "inactive");
+    state->omit_get_reply = true;
+    assert(sd_bus_set_method_call_timeout(manager->bus, 80000) >= 0);
+    assert(arg_cgroup_confirm_scope_end(manager, scope, &error) == ARG_CGROUP_RETRY);
+    state->omit_get_reply = false;
+    assert(sd_bus_set_method_call_timeout(manager->bus, 3000000) >= 0);
+    strcpy(state->units[3].active, "active"); close(fd);
+    assert(state->starts == starts && state->stops == stops && state->sets == sets);
+    puts("Scope termination: Unit state, kernel occupancy, identity, access and timeout tests passed");
+}
+
 static void test_bus_failures(ArgCgroupManager *manager, MockState *state)
 {
     ArgCgroupError error;
@@ -665,6 +708,7 @@ static void test_manager(void)
     assert(arg_cgroup_sample(&manager, &scope, &sample, &error) == ARG_CGROUP_OK);
     assert(!sample.populated && !sample.count && sample.weight == 100);
     free(sample.pids);
+    test_scope_end(&manager, state, &scope);
     assert(arg_cgroup_set_weight(&manager, &scope, 777, &error) == ARG_CGROUP_OK);
     assert(state->sets == 1 && state->requested_weight == 777);
     assert(arg_cgroup_sample(&manager, &scope, &sample, &error) == ARG_CGROUP_OK);
