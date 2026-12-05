@@ -27,6 +27,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int attach_write_fault;
+static unsigned attach_write_calls;
+ssize_t __real_write(int, const void *, size_t);
+ssize_t __wrap_write(int fd, const void *data, size_t count)
+{
+    ++attach_write_calls;
+    if (attach_write_fault == 1) return (ssize_t)count - 1;
+    if (attach_write_fault == 2) { errno = EINTR; return -1; }
+    if (attach_write_fault == 3) { errno = EPERM; return -1; }
+    return __real_write(fd, data, count);
+}
+
 static void write_fixture(int group, const char *name, const char *contents)
 {
     int fd = openat(group, name, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -447,6 +459,84 @@ static void mock_serve(int fd, MockState *state)
     _exit(0);
 }
 
+typedef struct { bool permit; unsigned calls; } AttachGuard;
+
+static bool attach_guard(void *context)
+{
+    AttachGuard *guard = context;
+    ++guard->calls;
+    return guard->permit;
+}
+
+static void test_attach_transport(ArgCgroupManager *manager, MockState *state,
+    const ArgCgroupUnit *scope)
+{
+    ArgCgroupUnit source;
+    ArgCgroupError error;
+    assert(arg_cgroup_observe(manager, "arg-app.slice", &source, &error) == ARG_CGROUP_OK);
+    AttachGuard guard = {.permit = true};
+    bool sent = true;
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_OK);
+    assert(sent && guard.calls == 1 && attach_write_calls == 1);
+    int group = openat(manager->root_fd, scope->control_group + 1, O_RDONLY | O_DIRECTORY);
+    assert(group >= 0);
+    int file = openat(group, "cgroup.procs", O_RDONLY);
+    assert(file >= 0);
+    char actual[32] = {0}, expected[32];
+    snprintf(expected, sizeof expected, "%ld\n", (long)getpid());
+    assert(read(file, actual, sizeof actual - 1) == (ssize_t)strlen(expected));
+    assert(!strcmp(actual, expected) && close(file) == 0);
+    ++source.inode;
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_NOT_OWNED && !sent);
+    assert(attach_write_calls == 1 && guard.calls == 1);
+    --source.inode;
+    guard.permit = false;
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_RETRY && !sent);
+    assert(attach_write_calls == 1 && guard.calls == 2);
+    guard.permit = true;
+    state->units[3].delegate = 1;
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_NOT_OWNED && !sent);
+    state->units[3].delegate = 0;
+    assert(fchmodat(group, "cgroup.procs", 0000, 0) == 0);
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_DENIED && !sent);
+    assert(fchmodat(group, "cgroup.procs", 0600, 0) == 0);
+    assert(unlinkat(group, "cgroup.procs", 0) == 0);
+    assert(symlinkat("cpu.weight", group, "cgroup.procs") == 0);
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_INVALID && !sent);
+    assert(unlinkat(group, "cgroup.procs", 0) == 0);
+    write_fixture(group, "cgroup.procs", "");
+    assert(attach_write_calls == 1 && guard.calls == 2);
+    for (int fault = 1; fault <= 3; ++fault) {
+        attach_write_fault = fault;
+        ArgCgroupResult result = arg_cgroup_attach_one(manager, scope, &source, getpid(),
+            attach_guard, &guard, &sent, &error);
+        assert(result == (fault == 1 ? ARG_CGROUP_IO : fault == 2 ? ARG_CGROUP_RETRY : ARG_CGROUP_DENIED));
+        assert(sent && attach_write_calls == (unsigned)fault + 1); /* Never retry a partial PID. */
+    }
+    attach_write_fault = 0;
+    state->omit_get_reply = true;
+    assert(sd_bus_set_method_call_timeout(manager->bus, 80000) >= 0);
+    assert(arg_cgroup_attach_one(manager, scope, &source, getpid(), attach_guard, &guard,
+        &sent, &error) == ARG_CGROUP_RETRY && !sent);
+    assert(attach_write_calls == 4 && guard.calls == 5);
+    state->omit_get_reply = false;
+    assert(sd_bus_set_method_call_timeout(manager->bus, 3000000) >= 0);
+    assert(state->starts == 3 && state->stops == 0 && state->sets == 0);
+    int source_group = openat(manager->root_fd, source.control_group + 1, O_RDONLY | O_DIRECTORY);
+    assert(source_group >= 0);
+    file = openat(source_group, "cgroup.procs", O_RDONLY);
+    assert(file >= 0 && read(file, actual, sizeof actual) == 0);
+    close(file); close(source_group);
+    close(group);
+    puts("single-PID kernel write, Unit/guard rejection, permissions and interrupted-write tests passed");
+}
+
 static int remove_fixture(const char *path, const struct stat *status,
                            int type, struct FTW *walk)
 {
@@ -665,6 +755,7 @@ static void test_manager(void)
     assert(arg_cgroup_sample(&manager, &scope, &sample, &error) == ARG_CGROUP_OK);
     assert(!sample.populated && !sample.count && sample.weight == 100);
     free(sample.pids);
+    test_attach_transport(&manager, state, &scope);
     assert(arg_cgroup_set_weight(&manager, &scope, 777, &error) == ARG_CGROUP_OK);
     assert(state->sets == 1 && state->requested_weight == 777);
     assert(arg_cgroup_sample(&manager, &scope, &sample, &error) == ARG_CGROUP_OK);
