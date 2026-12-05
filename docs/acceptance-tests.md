@@ -41,7 +41,7 @@ cat "$work/baseline.txt"
 - `XDG_STATE_HOME`은 ARG 상태를, `XDG_DATA_HOME`은 관리 앱 루트(`$XDG_DATA_HOME/arg/apps`)를 시험 디렉터리에 둔다. `XDG_CONFIG_HOME`의 격리 효과는 프로그램의 지원 여부를 확인한다. 같은 UID에서는 User Manager, `XDG_RUNTIME_DIR`와 `/run/user/<UID>/arg/controller.lock`이 공유된다. 기존 Controller 잠금, ARG Unit 또는 `arg` 프로세스가 보이면 제품 실행을 보류하고 사용 상황을 확인한다.
 - RUN 전 발표 프로그램별로 병합된 실행 모듈과 프로그램 자체가 지원하는 프로필·설정 경로를 확인해 `$work/profiles` 아래 새 프로필 또는 별도 시험 계정으로 실행한다. 실제 프로필과 로그인·사용자 데이터를 공유하지 않는지 확인하고, 격리 계약이나 실행 백엔드가 없으면 해당 사례를 `BLOCKED`로 기록한다. 개발 중인 AI 세션과 기존 앱은 시험 대상에서 제외한다. [#17 독립 실행](https://github.com/sys-arg/arg-ubuntu/issues/17)
 - 수집기 기본 실행은 ARG 이름의 Unit 인벤토리와 관측된 기본 slice를 읽는다. 인벤토리가 비어 있으면 `none listed; no managed integration evidence`를 기록한다. 개별 scope의 이름은 Controller의 확정 경로에서 얻어 `--unit`으로 지정한다. `--pid`와 `--external-pid`는 관측 대상에 붙이는 표지이며 소유권은 제품에서 확인한다.
-- 수집기 반환값 `0`은 요청된 조회와 출력의 성공을 뜻한다. `1`은 조회·출력 실패 또는 누락된 관측값을, `2`는 인자 오류나 일반 사용자 조건 위반을 뜻한다. 빈 `cgroup.procs`는 `<empty>`로 출력된다. 사라진 scope와 PID의 조회 실패는 다른 생명주기 관측값과 함께 판정한다. Unit과 PID는 순차 읽기이므로 상태가 움직이는 구간에서는 재수집한다.
+- 수집기 반환값 `0`은 요청된 조회와 출력의 성공을 뜻한다. `1`은 조회·출력 실패 또는 누락된 관측값을, `2`는 인자 오류나 일반 사용자 조건 위반을 뜻한다. 빈 `cgroup.procs`는 `<empty>`로 출력된다. 확인된 Unit 부재와 조회 실패는 별도 진단으로 기록한다. 실제 종료는 다른 생명주기 관측값과 함께 판정한다. Unit과 PID는 순차 읽기이므로 상태가 움직이는 구간에서는 재수집한다.
 
 RUN 이후 보조 터미널에서 다음 명령을 실행한다. 변수에는 해당 실행에서 확인한 Unit 이름과 실제 메인 PID를 입력한다. 외부 비교 프로세스가 있으면 `--external-pid "$external_pid"`를 추가한다. `>...`는 검증자가 임시 기록을 보관하기 위한 셸 리다이렉션이다.
 

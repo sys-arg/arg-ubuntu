@@ -62,6 +62,16 @@ if 'list-units' in sys.argv:
         print(unit, 'loaded active active')
 else:
     unit = sys.argv[-1]
+    if unit in ('missing.scope', 'partial.scope', 'incomplete.scope', 'wrong-id.scope', 'invalid-state.scope'):
+        reported_id = 'other.scope' if unit == 'wrong-id.scope' else unit
+        print(f'Id={reported_id}\\nLoadState=not-found')
+        if unit == 'partial.scope':
+            sys.exit(5)
+        if unit == 'invalid-state.scope':
+            print('ActiveState=active\\nSubState=running')
+        elif unit != 'incomplete.scope':
+            print('ActiveState=inactive\\nSubState=dead')
+        sys.exit(0)
     group = '/test-user/arg.slice'
     slice_name = 'arg-agent.slice'
     if unit in ('arg-agent.slice', 'arg-app.slice'):
@@ -81,6 +91,21 @@ else:
            "cpu.weight:\n100", "cpu.weight:\n400", "cpu.stat:\nusage_usec 3000",
            "memory.current:\n4096", "cgroup.events:\npopulated 0", "cgroup.procs:\n<empty>",
            "Unit=demo-agent.scope")
+    absent = "Unit not found; no cgroup data available"
+    expect("confirmed missing Unit", [COLLECT, "--unit", "missing.scope"], fixture, 1,
+           "LoadState=not-found ActiveState=inactive SubState=dead (systemctl exit=0)", absent)
+    report = expect("partial Unit response followed by another Unit", [COLLECT, "--unit", "partial.scope",
+                    "--unit", scope], fixture, 1,
+                    "LoadState=not-found ActiveState=<unavailable> SubState=<unavailable> (systemctl exit=5)",
+                    "systemctl show failed; Unit properties could not be confirmed")
+    assert absent not in report, report
+    _, separator, remaining = report[report.index("systemctl show failed"):].partition(f"Unit={scope}\n")
+    assert separator and "cpu.stat:\nusage_usec 3000" in remaining.partition("\nUnit=")[0], report
+    for unit in ("incomplete.scope", "wrong-id.scope", "invalid-state.scope"):
+        report = expect(f"invalid Unit properties for {unit}", [COLLECT, "--unit", unit], fixture, 1,
+                        "systemctl exit=0", "UNAVAILABLE: Unit properties could not be confirmed")
+        assert absent not in report, report
+
     (mount / app / "memory.current").unlink()
     expect("mock path and counter errors", [COLLECT, "--unit", "invalid.scope",
            "--unit", "foreign.scope", "--unit", scope], fixture, 1,
@@ -210,7 +235,9 @@ def host_cases(root, env):
                f"StartTimeTicksSinceBoot={ticks}", cgroup, "none listed; no managed integration evidence")
         assert sleep.wait(timeout=5) == 0
     expect("missing Unit and PID", [COLLECT, "--unit", "arg-acceptance-missing.scope",
-           "--pid", "2147483647"], env, 1, "Unit not found", "exit is unconfirmed")
+           "--pid", "2147483647"], env, 1,
+           "LoadState=not-found ActiveState=inactive SubState=dead (systemctl exit=0)",
+           "Unit not found; no cgroup data available", "exit is unconfirmed")
 
 
 def main():

@@ -111,11 +111,15 @@ collect_unit() {
     emit '  LoadState=%s ActiveState=%s SubState=%s (systemctl exit=%s)\n' \
         "${load:-<unavailable>}" "${active:-<unavailable>}" "${sub:-<unavailable>}" "$rc"
     emit '  ControlGroup=%q Slice=%q\n' "$group" "$slice"
-    if [[ $load == not-found ]]; then
+    if (( rc != 0 )); then
+        unavailable 'systemctl show failed; Unit properties could not be confirmed'
+        return
+    fi
+    if [[ $id == "$unit" && $load == not-found && $active == inactive && $sub == dead ]]; then
         unavailable 'Unit not found; no cgroup data available'
         return
     fi
-    if (( rc != 0 )) || [[ $id != "$unit" || $load != loaded || -z $active || -z $sub ]]; then
+    if [[ $id != "$unit" || $load != loaded || -z $active || -z $sub ]]; then
         unavailable 'Unit properties could not be confirmed'
         return
     fi
