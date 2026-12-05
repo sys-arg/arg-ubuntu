@@ -96,3 +96,24 @@ VM 원본 기록은 `/tmp/arg-issue20-vm/m-first.log`, `m-firstlaunch.log`, `m-e
 - 통합된 제품의 CPUWeight 정책 비교 및 성능 측정은 #24 범위다.
 
 이번 결과는 Chrome MVP 백엔드와 #17 통합 도구의 실제 재편입 검증 완료를 의미한다. 전체 #20 또는 전체 제품 인수 검증 완료로 표시하지 않는다.
+
+## PR 제출 전 최신 dev 회귀 검증
+
+PR 준비 시 `dev`가 `5a534bdbfa60bbd25b14bd7f391973a0f56d5173`으로 갱신돼 이를 병합했다. `src/cgroup_manager_internal.h`의 충돌은 #20의 이동 함수와 dev의 기존 조회 함수 선언을 모두 보존해 해결했다. 최신 dev 기준 제품·테스트 코드 차이는 #20 범위만 포함한다.
+
+Ubuntu 일반 사용자의 별도 임시 디렉터리에서 위 빌드·전체 테스트 명령을 다시 실행해 C 테스트 실행 파일 13개와 PTY 테스트 24개가 통과했다. 다음 sanitizer와 정적 분석도 통과했다.
+
+```sh
+gcc -Iinclude -std=c11 -Wall -Wextra -Werror -fanalyzer \
+    -c src/app_scope.c -o tests/.build/analyzer-app-scope.o
+gcc -Iinclude $(pkg-config --cflags libsystemd) \
+    -std=c11 -Wall -Wextra -Werror -fanalyzer \
+    -c src/cgroup_manager.c -o tests/.build/analyzer-cgroup.o
+gcc -Iinclude -std=c11 -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -g \
+    tests/test_app_scope.c -Wl,--wrap=open,--wrap=syscall \
+    -o tests/.build/test_app_scope_san
+ASAN_OPTIONS=detect_leaks=1 ./tests/.build/test_app_scope_san
+```
+
+이 병합 이후 VM 실측은 다시 실행하지 않았다. 앞의 VM 결과는 최초 기준 dev와 명시한 #17 커밋에 #20 코드를 조합한 실행 파일의 결과이며, 최신 Controller–TUI 제품 통합의 실측 결과가 아니다.
