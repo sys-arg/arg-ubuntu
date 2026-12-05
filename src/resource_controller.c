@@ -14,6 +14,12 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+typedef enum {
+    WEIGHT_MAY_HAVE_SENT,
+    WEIGHT_UNSENT,
+    WEIGHT_UNSENT_RECORDED,
+} WeightDelivery;
+
 struct ArgResourceController {
     ArgCgroupManager *manager;
     const ArgStateIo *state;
@@ -22,6 +28,7 @@ struct ArgResourceController {
     bool pending_update;
     struct {
         bool active;
+        WeightDelivery delivery;
         ArgCgroupUnit unit;
         uint64_t target;
     } unsettled[3];
@@ -33,9 +40,10 @@ static const char *const records[] = {
     "cpuweight-agent-v1.pending", "cpuweight-app-v1.pending", "cpuweight-parent-v1.pending",
 };
 
-/* Local, same-boot format. The file name identifies the slice. A version
- * marker, exact length and identity checks reject incomplete or invalid data. */
+/* Local, same-boot format. The file name identifies the slice. Keep accepting
+ * v1 as potentially sent. The second marker proves only cleanup remains. */
 #define WEIGHT_RECORD_MAGIC UINT64_C(0x4152474350550001)
+#define WEIGHT_RECORD_UNSENT_MAGIC UINT64_C(0x4152474350550002)
 typedef struct {
     uint64_t magic, device, inode, target;
     unsigned char invocation[16];
@@ -68,7 +76,8 @@ static bool load_recovery(ArgResourceController *controller)
         close(fd);
 
         static const unsigned char zero_id[16];
-        if (count != 0 || received != sizeof record || record.magic != WEIGHT_RECORD_MAGIC ||
+        if (count != 0 || received != sizeof record ||
+            (record.magic != WEIGHT_RECORD_MAGIC && record.magic != WEIGHT_RECORD_UNSENT_MAGIC) ||
             record.target < 1 || record.target > 10000 || record.path[0] != '/' ||
             !memchr(record.path, 0, sizeof record.path) ||
             memcmp(record.invocation, zero_id, sizeof zero_id) == 0 ||
@@ -83,6 +92,8 @@ static bool load_recovery(ArgResourceController *controller)
         memcpy(unit->control_group, record.path, sizeof unit->control_group);
         controller->unsettled[i].target = record.target;
         controller->unsettled[i].active = true;
+        controller->unsettled[i].delivery = record.magic == WEIGHT_RECORD_UNSENT_MAGIC ?
+                                           WEIGHT_UNSENT_RECORDED : WEIGHT_MAY_HAVE_SENT;
         controller->pending_update = true;
     }
     return true;
@@ -102,6 +113,35 @@ static ArgCgroupResult failure(ArgCgroupError *error, ArgCgroupResult result,
     *error = (ArgCgroupError){ .result = result, .system_errno = number };
     snprintf(error->message, sizeof error->message, "%s", message);
     return result;
+}
+
+static bool store_recovery(const ArgResourceController *controller, size_t index,
+                           const ArgCgroupUnit *unit, uint64_t target, uint64_t magic)
+{
+    WeightRecord record = {.magic = magic, .device = unit->device,
+                           .inode = unit->inode, .target = target};
+    memcpy(record.invocation, unit->invocation_id, sizeof record.invocation);
+    strcpy(record.path, unit->control_group);
+    return arg_state_write_at(controller->recovery, records[index], &record, sizeof record) == ARG_OK;
+}
+
+static bool cleanup_unsent(ArgResourceController *controller, size_t index,
+                           ArgCgroupError *error)
+{
+    if (controller->unsettled[index].delivery == WEIGHT_UNSENT &&
+        store_recovery(controller, index, &controller->unsettled[index].unit,
+                       controller->unsettled[index].target, WEIGHT_RECORD_UNSENT_MAGIC))
+        controller->unsettled[index].delivery = WEIGHT_UNSENT_RECORDED;
+
+    /* Removal itself is safe even if replacing the old marker failed. If
+     * both fail, only this process knows the request was not sent. */
+    if (clear_recovery(controller, index))
+        return true;
+    failure(error, ARG_CGROUP_IO, errno,
+            controller->unsettled[index].delivery == WEIGHT_UNSENT ?
+            "Cannot record or clear confirmed unsent CPUWeight write" :
+            "Cannot clear confirmed unsent CPUWeight recovery record");
+    return false;
 }
 
 static bool same_unit(const ArgCgroupUnit *left, const ArgCgroupUnit *right)
@@ -207,6 +247,8 @@ static bool settle_weight(ArgResourceController *controller, size_t index,
                            ArgPolicySliceResult *value)
 {
     if (!controller->unsettled[index].active) return true;
+    if (controller->unsettled[index].delivery != WEIGHT_MAY_HAVE_SENT)
+        return cleanup_unsent(controller, index, &value->read_error);
     ArgCgroupUnit current;
     if (read_weight(controller, slices[index], &controller->unsettled[index].unit,
                     &current, value) &&
@@ -224,10 +266,17 @@ static bool settle_all(ArgResourceController *controller)
     ArgPolicySliceResult *values[] = { &controller->result.agent,
                                       &controller->result.app, &parent };
     bool ready = true;
+    ArgCgroupError cleanup_error = {0};
     for (size_t i = 0; i < 3; ++i) {
-        if (!settle_weight(controller, i, values[i])) ready = false;
+        if (!settle_weight(controller, i, values[i])) {
+            ready = false;
+            if (controller->unsettled[i].delivery != WEIGHT_MAY_HAVE_SENT)
+                cleanup_error = values[i]->read_error;
+        }
     }
-    if (!ready)
+    if (cleanup_error.result != ARG_CGROUP_OK)
+        controller->result.preparation_error = cleanup_error;
+    else if (!ready)
         failure(&controller->result.preparation_error, ARG_CGROUP_RETRY, EINPROGRESS,
                 "Awaiting original Unit weight target; no further writes");
     return ready;
@@ -241,23 +290,22 @@ static void request_weight(ArgResourceController *controller, size_t index,
         failure(error, ARG_CGROUP_RETRY, EINPROGRESS, "Weight request already outstanding");
         return;
     }
-    WeightRecord record = {.magic = WEIGHT_RECORD_MAGIC, .device = unit->device,
-                           .inode = unit->inode, .target = target};
-    memcpy(record.invocation, unit->invocation_id, sizeof record.invocation);
-    strcpy(record.path, unit->control_group);
-    if (arg_state_write_at(controller->recovery, records[index], &record, sizeof record) != ARG_OK) {
+    if (!store_recovery(controller, index, unit, target, WEIGHT_RECORD_MAGIC)) {
         failure(error, ARG_CGROUP_IO, errno, "Cannot store CPUWeight recovery record");
         return;
     }
     controller->unsettled[index].active = true;
+    controller->unsettled[index].delivery = WEIGHT_MAY_HAVE_SENT;
     controller->unsettled[index].unit = *unit;
     controller->unsettled[index].target = target;
     bool may_have_sent;
     arg_cgroup_set_weight_tracked(controller->manager, unit, target, &may_have_sent, error);
     /* Without a mutation, the record has no target to wait for. Even a
      * positive reply otherwise leaves the record until kernel observation. */
-    if (!may_have_sent && !clear_recovery(controller, index))
-        failure(error, ARG_CGROUP_IO, errno, "Cannot clear CPUWeight recovery record");
+    if (!may_have_sent) {
+        controller->unsettled[index].delivery = WEIGHT_UNSENT;
+        cleanup_unsent(controller, index, error);
+    }
 }
 
 /* ensure_slices may stop at the first absent CPU interface. Repair only the
@@ -374,10 +422,12 @@ ArgResult arg_resource_get(const ArgResourceController *controller, ArgPolicyRes
         return ARG_INVALID;
     }
     *out = controller->result;
-    out->mutation_pending = arg_cgroup_slice_start_pending(controller->manager) ||
-                            controller->unsettled[0].active ||
-                            controller->unsettled[1].active ||
-                            controller->unsettled[2].active;
+    out->mutation_pending = arg_cgroup_slice_start_pending(controller->manager);
+    for (size_t i = 0; i < 3; ++i) {
+        if (controller->unsettled[i].active &&
+            controller->unsettled[i].delivery == WEIGHT_MAY_HAVE_SENT)
+            out->mutation_pending = true;
+    }
     return ARG_OK;
 }
 
