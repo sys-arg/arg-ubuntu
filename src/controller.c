@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "controller.h"
+#include "application_registry.h"
 #include "resource_controller.h"
 #include "cgroup_manager_internal.h"
 
@@ -12,7 +13,34 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef enum { WORK_START, WORK_APPLY, WORK_RECHECK, WORK_EXIT } WorkKind;
+typedef enum { WORK_START, WORK_SCAN, WORK_APPLY, WORK_RECHECK, WORK_EXIT } WorkKind;
+
+static const ArgProgramView program_catalog[] = {
+    {.id = "codex", .group = ARG_GROUP_AGENT, .label = "Codex CLI"},
+    {.id = "claude", .group = ARG_GROUP_AGENT, .label = "Claude Code"},
+    {.id = "chrome", .group = ARG_GROUP_APP, .label = "Google Chrome"},
+    {.id = "vscode", .group = ARG_GROUP_APP, .label = "Visual Studio Code"},
+};
+enum { PROGRAM_COUNT = sizeof program_catalog / sizeof *program_catalog };
+
+static const ArgProgramId xterm_users[] = {"codex", "claude"};
+
+typedef struct {
+    ArgProgramPresence presence;
+    ArgCheckState executable;
+    ArgCheckState runtime;
+    ArgProgramIssue issue;
+    char detail[384];
+} RegistryProgram;
+
+/* Value-only data. The worker owns the Registry and everything it lends. */
+typedef struct {
+    ArgRegistryStatus status;
+    RegistryProgram programs[PROGRAM_COUNT];
+    ArgProgramPresence xterm_presence;
+    char xterm_detail[384];
+    char error[384];
+} RegistrySnapshot;
 
 typedef struct {
     WorkKind kind;
@@ -23,6 +51,7 @@ typedef struct {
     WorkKind kind;
     ArgResult status;
     ArgPolicyResult policy;
+    RegistrySnapshot registry;
     char detail[384];
 } Completion;
 
@@ -31,6 +60,9 @@ struct ArgController {
     int lock_fd;
     ArgActivityLog *log;
     ArgMonitor *monitor;
+    RegistrySnapshot registry;
+    ArgProgramView programs[PROGRAM_COUNT];
+    ArgSetupTargetView xterm;
     ArgScopeSnapshot scopes;
     ArgTuiSnapshot view;
     ArgRequestId last_id;
@@ -45,8 +77,8 @@ struct ArgController {
     bool policy_blocks_exit;
     bool monitor_failed;
 
-    /* Only the exchange is shared. Manager and policy objects live on the
-     * worker; the published view, Monitor and log live on the main thread. */
+    /* Only the exchange is shared. Manager, policy and Registry objects live
+     * on the worker. The main thread owns the published view, Monitor and log. */
     pthread_t worker;
     pthread_mutex_t mutex;
     pthread_cond_t wake;
@@ -55,17 +87,6 @@ struct ArgController {
     bool queued;
     bool completed;
     bool stopping;
-};
-
-static const ArgProgramView programs[] = {
-    {.id = "codex", .group = ARG_GROUP_AGENT, .label = "Codex CLI",
-     .detail = "Registry unavailable"},
-    {.id = "claude", .group = ARG_GROUP_AGENT, .label = "Claude Code",
-     .detail = "Registry unavailable"},
-    {.id = "chrome", .group = ARG_GROUP_APP, .label = "Google Chrome",
-     .detail = "Registry unavailable"},
-    {.id = "vscode", .group = ARG_GROUP_APP, .label = "Visual Studio Code",
-     .detail = "Registry unavailable"},
 };
 
 static void log_message(ArgController *controller, ArgLogLevel level, const char *detail)
@@ -137,11 +158,101 @@ static void check_exit(ArgCgroupManager *manager, Completion *done)
     free(sample.pids);
 }
 
+static void copy_registry_program(const ArgRegistry *registry, ArgProgramId id,
+                                  RegistryProgram *program)
+{
+    ArgProgramView current;
+    const char *detail;
+    if (arg_registry_current_view(registry, id, &current) != ARG_OK) {
+        program->issue = ARG_PROGRAM_ISSUE_DISCOVERY_FAILED;
+        detail = "Registry could not read the current program result";
+    } else {
+        program->presence = current.presence;
+        program->executable = current.executable;
+        program->runtime = current.runtime;
+        program->issue = current.issue;
+        detail = current.detail;
+        if (program->presence == ARG_PROGRAM_PRESENT && program->executable == ARG_CHECK_PASSED &&
+            program->runtime == ARG_CHECK_PASSED) {
+            const char *path = NULL;
+            if (arg_registry_ready_path(registry, id, &path) != ARG_OK || !path || path[0] != '/') {
+                program->executable = ARG_CHECK_UNKNOWN;
+                program->issue = ARG_PROGRAM_ISSUE_DISCOVERY_FAILED;
+                detail = "Registry could not confirm the current executable path";
+            }
+        }
+    }
+    if (detail)
+        snprintf(program->detail, sizeof program->detail, "%s", detail);
+}
+
+static void copy_registry_xterm(const ArgRegistry *registry, RegistrySnapshot *snapshot)
+{
+    /* Both Agent entries report the same xterm observation. */
+    const ArgRegistryDependency *dependencies;
+    size_t count;
+    if (arg_registry_dependencies(registry, xterm_users[0], &dependencies, &count) == ARG_OK) {
+        for (size_t i = 0; i < count; ++i) {
+            const ArgRegistryDependency *dependency = &dependencies[i];
+            if (dependency->id != ARG_REGISTRY_XTERM)
+                continue;
+            snapshot->xterm_presence = dependency->presence;
+            const char *detail = arg_registry_reason_text(dependency->reason);
+            snprintf(snapshot->xterm_detail, sizeof snapshot->xterm_detail, "%s", detail);
+            return;
+        }
+    }
+    snprintf(snapshot->xterm_detail, sizeof snapshot->xterm_detail,
+             "Registry could not read the current xterm result");
+}
+
+static bool registry_is_current(ArgRegistryStatus status)
+{
+    return status.state == ARG_REGISTRY_CURRENT && status.result == ARG_OK &&
+           status.generation != 0 && status.generation == status.attempt;
+}
+
+static void scan_registry(ArgRegistry **owner, const ArgStateIo *state,
+                          RegistrySnapshot *snapshot)
+{
+    const char *stage = "initialization";
+    ArgResult result = *owner ? ARG_OK : arg_registry_create(owner);
+    if (result == ARG_OK) {
+        ArgRegistryScan *scan = NULL;
+        stage = "scan start";
+        result = arg_registry_begin(*owner, &scan);
+        if (result == ARG_OK) {
+            result = arg_registry_collect(scan, state);
+            /* Always return a begun scan to its owner, even if collect failed. */
+            ArgResult published = arg_registry_publish(*owner, &scan);
+            stage = result == ARG_OK ? "scan publication" : "scan collection";
+            if (result == ARG_OK)
+                result = published;
+        }
+        snapshot->status = arg_registry_status(*owner);
+        if (result == ARG_OK && registry_is_current(snapshot->status)) {
+            for (size_t i = 0; i < PROGRAM_COUNT; ++i)
+                copy_registry_program(*owner, program_catalog[i].id, &snapshot->programs[i]);
+            copy_registry_xterm(*owner, snapshot);
+            return;
+        }
+    } else {
+        snapshot->status.reason = ARG_REGISTRY_RESOURCES;
+    }
+    snapshot->status.state = ARG_REGISTRY_FAILED;
+    snapshot->status.result = result == ARG_OK ? ARG_FAILED : result;
+    const char *reason = arg_registry_reason_text(snapshot->status.reason);
+    snprintf(snapshot->error, sizeof snapshot->error, "Registry %s failed (result %d): %s",
+             stage, snapshot->status.result,
+             *reason ? reason : "Registry could not provide a current result");
+}
+
 static void *backend(void *context)
 {
     ArgController *controller = context;
     ArgCgroupManager *manager = NULL;
     ArgResourceController *resource = NULL;
+    ArgRegistry *registry = NULL;
 
     pthread_mutex_lock(&controller->mutex);
     while (!controller->stopping) {
@@ -177,6 +288,9 @@ static void *backend(void *context)
             done.status = arg_resource_prepare(resource);
             break;
         }
+        case WORK_SCAN:
+            scan_registry(&registry, controller->state, &done.registry);
+            break;
         case WORK_APPLY:
             done.status = arg_resource_apply(resource, work.selection);
             break;
@@ -187,7 +301,7 @@ static void *backend(void *context)
             check_exit(manager, &done);
             break;
         }
-        if (resource && work.kind != WORK_EXIT)
+        if (resource && work.kind != WORK_EXIT && work.kind != WORK_SCAN)
             arg_resource_get(resource, &done.policy);
 
         pthread_mutex_lock(&controller->mutex);
@@ -196,19 +310,28 @@ static void *backend(void *context)
     }
     pthread_mutex_unlock(&controller->mutex);
 
+    if (registry)
+        arg_registry_destroy(registry);
     arg_resource_destroy(resource);
     arg_cgroup_close(manager);
     return NULL;
 }
 
-static void queue_work(ArgController *controller, Work work)
+static bool queue_work(ArgController *controller, Work work)
 {
+    if (controller->working)
+        return false;
     pthread_mutex_lock(&controller->mutex);
+    if (controller->stopping || controller->queued || controller->completed) {
+        pthread_mutex_unlock(&controller->mutex);
+        return false;
+    }
     controller->work = work;
     controller->queued = true;
     pthread_cond_signal(&controller->wake);
     pthread_mutex_unlock(&controller->mutex);
     controller->working = true;
+    return true;
 }
 
 static bool receive_completion(ArgController *controller, Completion *done)
@@ -221,6 +344,56 @@ static bool receive_completion(ArgController *controller, Completion *done)
     }
     pthread_mutex_unlock(&controller->mutex);
     return completed;
+}
+
+static void reset_registry_view(ArgController *controller, const char *detail,
+                                ArgProgramIssue issue)
+{
+    for (size_t i = 0; i < PROGRAM_COUNT; ++i) {
+        controller->programs[i] = program_catalog[i];
+        controller->programs[i].issue = issue;
+        controller->programs[i].detail = detail;
+    }
+    controller->xterm.presence = ARG_PROGRAM_PRESENCE_UNKNOWN;
+    controller->xterm.detail = detail;
+}
+
+static void publish_registry_scan(ArgController *controller, const RegistrySnapshot *snapshot)
+{
+    controller->registry = *snapshot;
+    const RegistrySnapshot *current = &controller->registry;
+    if (!registry_is_current(current->status)) {
+        reset_registry_view(controller, current->error, ARG_PROGRAM_ISSUE_DISCOVERY_FAILED);
+        log_message(controller, ARG_LOG_WARNING, current->error);
+        return;
+    }
+
+    controller->xterm.presence = current->xterm_presence;
+    controller->xterm.detail = current->xterm_detail[0] ? current->xterm_detail : NULL;
+    size_t ready = 0;
+    for (size_t i = 0; i < PROGRAM_COUNT; ++i) {
+        const RegistryProgram *entry = &current->programs[i];
+        ArgProgramView *program = &controller->programs[i];
+        *program = program_catalog[i];
+        program->presence = entry->presence;
+        program->executable = entry->executable;
+        program->runtime = entry->runtime;
+        program->issue = entry->issue;
+        program->detail = entry->detail[0] ? entry->detail : NULL;
+        if (program->presence == ARG_PROGRAM_PRESENT && program->executable == ARG_CHECK_PASSED &&
+            program->runtime == ARG_CHECK_PASSED)
+            ++ready;
+        if (program->detail) {
+            char message[512];
+            snprintf(message, sizeof message, "Registry %s: %s", program->label, program->detail);
+            log_message(controller, program->issue == ARG_PROGRAM_ISSUE_DISCOVERY_FAILED ?
+                        ARG_LOG_WARNING : ARG_LOG_INFO, message);
+        }
+    }
+    char message[96];
+    snprintf(message, sizeof message, "Registry scan completed: %zu of %d programs Ready",
+             ready, PROGRAM_COUNT);
+    log_message(controller, ARG_LOG_INFO, message);
 }
 
 static ArgStatusError policy_error(const ArgCgroupError *error)
@@ -406,8 +579,12 @@ static ArgResult pump(void *context)
 {
     ArgController *controller = context;
     if (!controller->started) {
+        if (!queue_work(controller, (Work){.kind = WORK_START})) {
+            snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
+                     "Cannot queue Controller startup");
+            return ARG_FAILED;
+        }
         controller->started = true;
-        queue_work(controller, (Work){.kind = WORK_START});
         return ARG_OK;
     }
     if (controller->fatal_detail[0])
@@ -422,10 +599,27 @@ static ArgResult pump(void *context)
             log_message(controller, ARG_LOG_ERROR, controller->fatal_detail);
             return ARG_FAILED;
         }
-        if (done.kind == WORK_EXIT)
+        if (done.kind == WORK_SCAN) {
+            publish_registry_scan(controller, &done.registry);
+        } else if (done.kind == WORK_EXIT) {
             publish_exit(controller, &done);
-        else
+        } else {
             publish_policy(controller, &done);
+            /* Give the initial scan one turn before any policy recheck.
+             * The policy's pending-write guards still apply to requests. */
+            if (done.kind == WORK_START) {
+                if (!queue_work(controller, (Work){.kind = WORK_SCAN})) {
+                    snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
+                             "Cannot queue Registry scan");
+                    return ARG_FAILED;
+                }
+                controller->registry.status.state = ARG_REGISTRY_SCANNING;
+                controller->registry.status.result = ARG_BUSY;
+                controller->registry.status.reason = ARG_REGISTRY_REASON_NONE;
+                reset_registry_view(controller, "Registry scan in progress", ARG_PROGRAM_ISSUE_NONE);
+                log_message(controller, ARG_LOG_INFO, "Registry initial scan started");
+            }
+        }
         ++controller->view.revision;
     }
     if (controller->fatal_detail[0])
@@ -433,8 +627,12 @@ static ArgResult pump(void *context)
     if (controller->view.exit.may_close_tui)
         return ARG_OK;
     sample_monitor(controller);
-    if (!controller->working && controller->policy_pending && retry_due(controller))
-        queue_work(controller, (Work){.kind = WORK_RECHECK});
+    if (!controller->working && controller->policy_pending && retry_due(controller) &&
+        !queue_work(controller, (Work){.kind = WORK_RECHECK})) {
+        snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
+                 "Cannot queue CPUWeight recheck");
+        return ARG_FAILED;
+    }
     return ARG_OK;
 }
 
@@ -450,8 +648,8 @@ static bool valid_install_target(ArgInstallTarget target)
     case ARG_INSTALL_TARGET_PROGRAM:
         if (!target.data.program)
             return false;
-        for (size_t i = 0; i < sizeof programs / sizeof *programs; ++i)
-            if (strcmp(target.data.program, programs[i].id) == 0)
+        for (size_t i = 0; i < PROGRAM_COUNT; ++i)
+            if (strcmp(target.data.program, program_catalog[i].id) == 0)
                 return true;
         return false;
     case ARG_INSTALL_TARGET_DEPENDENCY: return target.data.dependency == ARG_DEPENDENCY_XTERM;
@@ -543,6 +741,8 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
         return ARG_BUSY;
     if (controller->last_id == UINT64_MAX)
         return ARG_FAILED;
+    if (!queue_work(controller, work))
+        return ARG_FAILED;
 
     ArgRequestStatus accepted = {.id = ++controller->last_id, .state = ARG_REQUEST_PENDING};
     if (work.kind == WORK_EXIT)
@@ -551,7 +751,6 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
         controller->view.weight_request = accepted;
     ++controller->view.revision;
     *out_id = accepted.id;
-    queue_work(controller, work);
     return ARG_OK;
 }
 
@@ -598,8 +797,16 @@ ArgResult arg_controller_create(ArgActivityLog *log, ArgController **out,
     controller->lock_fd = -1;
     controller->log = log;
     controller->view = (ArgTuiSnapshot){
-        .revision = 1, .programs = programs, .program_count = sizeof programs / sizeof *programs,
+        .revision = 1, .programs = controller->programs, .program_count = PROGRAM_COUNT,
+        .setup = {.targets = &controller->xterm, .target_count = 1},
     };
+    controller->xterm = (ArgSetupTargetView){
+        .target = {.kind = ARG_INSTALL_TARGET_DEPENDENCY, .data.dependency = ARG_DEPENDENCY_XTERM},
+        .label = "xterm",
+        .required_by = xterm_users,
+        .required_by_count = sizeof xterm_users / sizeof *xterm_users,
+    };
+    reset_registry_view(controller, "Registry has not scanned yet", ARG_PROGRAM_ISSUE_NONE);
 
     errno = 0;
     ArgResult result = arg_state_io_open(&controller->state);
@@ -633,7 +840,7 @@ ArgResult arg_controller_create(ArgActivityLog *log, ArgController **out,
             status = pthread_create(&controller->worker, NULL, backend, controller);
             if (status == 0) {
                 log_message(controller, ARG_LOG_INFO,
-                            "Registry, program execution and automatic installation are unavailable");
+                            "Program execution and automatic installation are unavailable");
                 *out = controller;
                 return ARG_OK;
             }
@@ -668,6 +875,8 @@ void arg_controller_destroy(ArgController *controller)
     controller->stopping = true;
     pthread_cond_signal(&controller->wake);
     pthread_mutex_unlock(&controller->mutex);
+    /* The worker returns any in-flight scan and destroys its Registry before
+     * State I/O and the Controller lock are released. */
     pthread_join(controller->worker, NULL);
     pthread_cond_destroy(&controller->wake);
     pthread_mutex_destroy(&controller->mutex);

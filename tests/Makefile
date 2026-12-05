@@ -43,10 +43,13 @@ CONTROLLER_TEST_OBJECTS := $(CONTROLLER_TEST_MODULES:%=tests/.build/%.o)
 CONTROLLER_TEST_WRAPS := arg_state_io_open arg_state_io_close arg_state_lock \
 	arg_cgroup_open arg_cgroup_close arg_cgroup_observe arg_cgroup_sample arg_cgroup_confirm_absence \
 	arg_resource_create arg_resource_destroy arg_resource_apply arg_resource_prepare \
-	arg_resource_get arg_monitor_sample
+	arg_resource_get arg_monitor_sample pthread_cond_wait pthread_cond_signal \
+	arg_registry_create arg_registry_destroy arg_registry_begin arg_registry_collect \
+	arg_registry_publish arg_registry_status arg_registry_current_view \
+	arg_registry_ready_path arg_registry_dependencies
 tests/.build/test_controller: $(CONTROLLER_TEST_OBJECTS) tests/.build/state_io.o \
-	tests/.build/monitor.o tests/.build/metrics.o
-tests/.build/test_controller: LDLIBS += -pthread $(shell pkg-config --libs libsystemd) \
+	tests/.build/monitor.o tests/.build/metrics.o tests/.build/application_registry.o
+tests/.build/test_controller: LDLIBS += -pthread $(shell pkg-config --libs libsystemd json-c) \
 	$(CONTROLLER_TEST_WRAPS:%=-Wl,--wrap=%)
 $(CONTROLLER_TEST_OBJECTS): CPPFLAGS += $(shell pkg-config --cflags libsystemd) -pthread
 
