@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "state_io.h"
+#include "state_io_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -385,7 +386,17 @@ ArgResult arg_state_open_read(const ArgStateIo *io, ArgStateDirectory directory,
         !valid_name(name))
         return ARG_INVALID;
 
-    int fd = open_state_file(io->roots[directory], name);
+    return arg_state_read_at(io->roots[directory], name, out_fd);
+}
+
+ArgResult arg_state_read_at(int directory, const char *name, int *out_fd)
+{
+    if (!out_fd)
+        return ARG_INVALID;
+    *out_fd = -1;
+    if (directory < 0 || !valid_name(name))
+        return ARG_INVALID;
+    int fd = open_state_file(directory, name);
     if (fd < 0)
         return errno == ENOENT ? ARG_UNAVAILABLE : ARG_FAILED;
     *out_fd = fd;
@@ -441,7 +452,13 @@ ArgResult arg_state_write(const ArgStateIo *io, ArgStateDirectory directory,
         !valid_name(name) || (data == NULL && size != 0))
         return ARG_INVALID;
 
-    int parent = io->roots[directory];
+    return arg_state_write_at(io->roots[directory], name, data, size);
+}
+
+ArgResult arg_state_write_at(int parent, const char *name, const void *data, size_t size)
+{
+    if (parent < 0 || !valid_name(name) || (!data && size))
+        return ARG_INVALID;
     struct stat info;
     if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!safe_file(&info, false, 0022))
@@ -478,7 +495,7 @@ static int checked_runtime_directory(int fd, uid_t owner, mode_t mask,
     return -1;
 }
 
-static int open_lock_directory(void)
+int arg_state_runtime_open(void)
 {
     int run = checked_runtime_directory(open("/run", DIRECTORY_FLAGS),
                                         0, 0022, 0);
@@ -562,7 +579,7 @@ ArgResult arg_state_lock(const ArgStateIo *io, int *out_fd)
     if (io == NULL)
         return ARG_INVALID;
 
-    int directory = open_lock_directory();
+    int directory = arg_state_runtime_open();
     if (directory < 0)
         return ARG_FAILED;
     int fd = open_controller_lock(directory);
