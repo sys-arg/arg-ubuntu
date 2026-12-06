@@ -39,6 +39,7 @@ struct Process {
     int child_fd;
     bool child_exited, gate_released;
     ChildError child_error;
+    ChildError gate_error;
     size_t error_bytes;
     int64_t started;
 };
@@ -197,6 +198,8 @@ static ArgResult pm_spawn(Process *process, char *const argv[], char **environme
                 pm_error(&process->info, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_IO, errno);
         }
     }
+    if (!process->gate_released && process->info.state == ARG_INSTANCE_FAILED)
+        process->gate_error = (ChildError){process->info.stage, process->info.system_errno};
     /* Closing the gate also aborts the child when identity registration fails. */
     close(gate[0]); gate[0] = -1;
     close(null_fd); close(cwd);
@@ -731,11 +734,15 @@ ArgResult arg_process_poll(ArgProcessManager *manager)
     if (!manager) return ARG_INVALID;
     for (Process *p = manager->first; p; p = p->next) {
         pm_observe(manager, p);
-        /* A confirmed child-side launch failure is the primary diagnostic.
+        /* A structured child-side failure precedes a resulting gate abort.
+         * Otherwise retain the parent's gate failure as the primary diagnostic.
          * cgroup_error still carries the latest independent scope query. */
         if (p->error_bytes == sizeof p->child_error)
             pm_error(&p->info, ARG_INSTANCE_FAILED, ARG_FAILED,
                 p->child_error.stage, p->child_error.error);
+        else if (p->gate_error.stage != ARG_LAUNCH_NONE)
+            pm_error(&p->info, ARG_INSTANCE_FAILED, ARG_FAILED,
+                p->gate_error.stage, p->gate_error.error);
     }
     return ARG_OK;
 }

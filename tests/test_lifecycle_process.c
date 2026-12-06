@@ -26,6 +26,10 @@ ArgCgroupResult arg_cgroup_confirm_scope_end(ArgCgroupManager *manager,
 {
     assert(manager); *error = (ArgCgroupError){0};
     Process *p = lookup(scope->name); assert(p);
+    if (fail_observe) {
+        *error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = ETIMEDOUT};
+        return ARG_CGROUP_RETRY;
+    }
     if (foreign_scope) return ARG_CGROUP_NOT_OWNED;
     if (force_missing) return ARG_CGROUP_OK;
     size_t count; pid_t *pids = members(p, &count); free(pids);
@@ -106,6 +110,33 @@ static void failed_launch_proof(void)
     assert(arg_lifecycle_find(m, id, &v) == ARG_OK && v.system_errno == ENOENT);
     assert(arg_lifecycle_destroy(m) == ARG_OK && arg_process_destroy(fixture) == ARG_OK);
     fixture = NULL; fail_exec = false;
+}
+
+static void failed_gate_diagnostic(void)
+{
+    create_manager(); ArgLifecycleManager *m = lifecycle(); fail_gate_pidfd = true;
+    ArgInstanceId id; ArgProcessInfo error, source;
+    assert(launch("chrome", 7, &id, &error) == ARG_OK && !fail_gate_pidfd);
+    assert(arg_process_find(fixture, id, &source) == ARG_OK);
+    assert(source.state == ARG_INSTANCE_FAILED && source.stage == ARG_LAUNCH_IDENTITY);
+    assert(source.system_errno == EACCES && !source.runner_exec_confirmed);
+    fail_observe = true; /* First Lifecycle poll must still see the gate cause. */
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    ArgLifecycleInfo v;
+    assert(arg_lifecycle_find(m, id, &v) == ARG_OK && !v.termination_confirmed);
+    assert(v.launch_result == ARG_FAILED && v.launch_stage == ARG_LAUNCH_IDENTITY && v.launch_errno == EACCES);
+    assert(arg_process_find(fixture, id, &source) == ARG_OK);
+    assert(source.stage == ARG_LAUNCH_IDENTITY && source.system_errno == EACCES);
+    assert(source.cgroup_error.result == ARG_CGROUP_RETRY && source.cgroup_error.system_errno == ETIMEDOUT);
+    fail_observe = false; v = lifecycle_wait(m, id, true);
+    assert(v.state == ARG_INSTANCE_FAILED && v.result == ARG_FAILED && v.system_errno == EACCES);
+    assert(v.launch_stage == ARG_LAUNCH_IDENTITY && v.launch_errno == EACCES && v.cleanup_complete);
+    assert(arg_process_find(fixture, id, &source) == ARG_OK && source.payload_not_started);
+    assert(source.child_reaped && source.stage == ARG_LAUNCH_IDENTITY && source.system_errno == EACCES);
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(arg_lifecycle_find(m, id, &v) == ARG_OK && v.launch_errno == EACCES);
+    assert(arg_lifecycle_destroy(m) == ARG_OK && arg_process_destroy(fixture) == ARG_OK);
+    fixture = NULL;
 }
 
 static void unobserved_invocation(bool failed)
@@ -217,6 +248,7 @@ int main(int argc, char **argv)
     escaped_natural_exit(true, true); failed_launch_proof(); reentry_selected_stop();
     unobserved_invocation(false); unobserved_invocation(true);
     unobserved_live_profile();
+    failed_gate_diagnostic();
     assert(descriptors() == before);
     errno = 0; assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
     assert(nftw(scratch, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0);

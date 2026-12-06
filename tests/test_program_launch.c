@@ -38,6 +38,7 @@ static pid_t unreadable_pid;
 static pid_t reentered_pid;
 static pid_t outside_pid;
 static bool move_during_pin, pin_into_scope;
+static bool fail_gate_pidfd;
 static const char *outside_group = "/second-escape";
 static ArgRegistryProgram registry_program;
 
@@ -57,6 +58,7 @@ long process_syscall(long number, ...)
     if (number == SYS_pidfd_open) {
         pid_t pid = va_arg(args, pid_t); int flags = va_arg(args, int);
         va_end(args);
+        if (fail_gate_pidfd) { fail_gate_pidfd = false; errno = EACCES; return -1; }
         long fd = syscall(number, pid, flags);
         if (fd >= 0 && move_during_pin) {
             ArgSessionPid current; struct stat target;

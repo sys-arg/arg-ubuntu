@@ -23,12 +23,7 @@ struct LifecycleEntry {
     int main_fd;
     ArgInstanceState terminal_state;
     bool seen, valid, foreign, escaped, have_scope, profile_pinned, batch;
-    bool stop_failure;
     bool main_exited;
-    ArgInstanceState failure_state;
-    ArgLifecycleStage failure_stage;
-    ArgResult failure_result;
-    int failure_errno;
     int64_t deadline;
 };
 
@@ -72,27 +67,28 @@ static void lm_error(LifecycleEntry *p, ArgInstanceState state, ArgResult result
 static void lm_stop_failure(LifecycleEntry *p, ArgInstanceState state,
     ArgResult result, ArgLifecycleStage stage, int number)
 {
-    p->stop_failure = true;
-    p->failure_state = state; p->failure_stage = stage;
-    p->failure_result = result; p->failure_errno = number;
     p->stop_error = p->info.error;
     p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = result,
         .stage = stage, .system_errno = number, .error = p->info.error};
     lm_error(p, state, result, stage, number);
 }
 
-static void lm_timeout(LifecycleEntry *p, bool active)
+static void lm_stop_deadline(LifecycleEntry *p)
 {
+    if (!p->info.stop_pending) return;
+    int64_t now = lm_clock();
+    if (now >= 0 && now < p->deadline) return;
     p->info.stop_pending = false;
-    /* Preserve the last observation failure; the deadline itself is exposed
-     * as STOP/ETIMEDOUT even when Unit/sample validation returned early. */
-    if (p->info.error.result == ARG_CGROUP_OK) {
+    /* Request outcome is independent of the current instance observation.
+     * Never turn a healthy Running/Exited instance into a historical failure. */
+    ArgCgroupError error = p->info.error;
+    if (error.result == ARG_CGROUP_OK) {
         int number = p->info.system_errno ? p->info.system_errno : ETIMEDOUT;
-        p->info.error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = number};
-        strcpy(p->info.error.message, "Stop completion not confirmed before observation deadline");
+        error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = number};
+        strcpy(error.message, "Stop completion not confirmed before observation deadline");
     }
-    lm_stop_failure(p, active ? ARG_INSTANCE_CLEANUP_FAILED : ARG_INSTANCE_UNKNOWN,
-        ARG_FAILED, ARG_LIFECYCLE_STOP, ETIMEDOUT);
+    p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_FAILED,
+        .stage = ARG_LIFECYCLE_STOP, .system_errno = ETIMEDOUT, .error = error};
 }
 
 static bool lm_unit_equal(const ArgCgroupUnit *a, const ArgCgroupUnit *b)
@@ -199,18 +195,24 @@ static void lm_terminal(LifecycleEntry *p)
 
 static void lm_cleanup(LifecycleEntry *p)
 {
+    lm_stop_deadline(p);
     if (!p->info.cleanup_complete) {
         if (!p->profile_pinned || arg_state_profile_cleanup(p->profile) != ARG_OK) {
-            lm_error(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_CLEANUP, errno);
+            int number = errno;
+            lm_stop_deadline(p);
+            lm_error(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_CLEANUP, number);
             if (p->info.stop.requested && p->info.stop.result == ARG_BUSY)
                 p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_FAILED,
                     .stage = ARG_LIFECYCLE_CLEANUP, .system_errno = p->info.system_errno,
                     .error = p->info.error};
+            p->info.stop_pending = false;
             return;
         }
         p->info.cleanup_complete = true;
         arg_state_profile_release(p->profile); p->profile = NULL;
     }
+    lm_stop_deadline(p); /* Cleanup I/O may itself cross the observation deadline. */
+    p->info.stop_pending = false;
     if (p->info.stop.requested && p->info.stop.result == ARG_BUSY)
         p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_OK};
     lm_terminal(p);
@@ -220,7 +222,6 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
 {
     ArgLifecycleInfo *v = &p->info;
     const ArgLifecycleObservation *s = &p->last;
-    bool stop_failed = p->stop_failure;
     v->main_pid_confirmed = v->stop_available = v->owned_and_populated = false;
     if (v->termination_confirmed) {
         lm_cleanup(p);
@@ -265,13 +266,12 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
         if (p->escaped || (p->main_fd >= 0 && lm_main_ended(p) == 0 && !v->main_pid_confirmed)) {
             lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_PID, EXDEV);
         } else {
-            v->state = v->stop_pending ? ARG_INSTANCE_STOPPING :
-                stop_failed ? p->failure_state : s->state;
-            v->result = v->stop_pending ? ARG_BUSY : stop_failed ? p->failure_result : s->result;
-            v->stage = v->stop_pending ? ARG_LIFECYCLE_STOP :
-                stop_failed ? p->failure_stage : ARG_LIFECYCLE_NONE;
+            lm_stop_deadline(p);
+            v->state = v->stop_pending ? ARG_INSTANCE_STOPPING : s->state;
+            v->result = v->stop_pending ? ARG_BUSY : s->result;
+            v->stage = v->stop_pending ? ARG_LIFECYCLE_STOP : ARG_LIFECYCLE_NONE;
             v->system_errno = v->stop_pending ? p->stop_error.system_errno :
-                stop_failed ? p->failure_errno : s->system_errno;
+                s->system_errno;
             if (v->stop_pending) v->error = p->stop_error;
             if (v->state == ARG_INSTANCE_RUNNING && !v->main_pid_confirmed)
                 lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_PID, EAGAIN);
@@ -291,8 +291,7 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
     }
     if (s->child_reaped && lm_main_ended(p) == 1 &&
         arg_cgroup_confirm_scope_end(m->cgroup, &v->scope, &v->error) == ARG_CGROUP_OK) {
-        v->termination_confirmed = true; v->stop_pending = v->stop_available = false;
-        p->stop_failure = false;
+        v->termination_confirmed = true; v->stop_available = false;
         v->main_pid_confirmed = v->owned_and_populated = false;
         v->state = s->state == ARG_INSTANCE_FAILED && !v->stop_accepted ? ARG_INSTANCE_FAILED : ARG_INSTANCE_EXITED;
         p->terminal_state = v->state;
@@ -309,7 +308,8 @@ static void lm_update_batch(ArgLifecycleManager *m)
         for (LifecycleEntry *p = m->first; p; p = p->next) {
             if (!p->batch) continue;
             ++m->all.targets;
-            if (p->info.termination_confirmed && p->info.cleanup_complete) ++m->all.completed;
+            if (p->info.termination_confirmed && p->info.cleanup_complete &&
+                (!p->info.stop.requested || p->info.stop.result == ARG_OK)) ++m->all.completed;
             else if (p->info.stop_pending) m->all.pending = true;
             else ++m->all.failed;
         }
@@ -395,14 +395,13 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *m)
             p->profile_pinned = true;
     }
     for (LifecycleEntry *p = m->first; p; p = p->next) {
+        lm_stop_deadline(p); /* Expire before refresh can publish late completion. */
         if (!p->seen || !p->valid) {
             result = ARG_UNAVAILABLE; p->info.owned_and_populated = false;
             if (!p->info.termination_confirmed)
                 lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_TRACKER, ESTALE);
         } else lm_refresh(m, p);
-        int64_t now = lm_clock();
-        if (p->info.stop_pending && (now < 0 || now >= p->deadline))
-            lm_timeout(p, p->info.owned_and_populated);
+        lm_stop_deadline(p); /* Also cover blocking reads and early error returns. */
     }
     m->current = result == ARG_OK;
     if (lm_publish(m) != ARG_OK) return ARG_FAILED;
@@ -464,7 +463,6 @@ static ArgResult lm_stop_one(ArgLifecycleManager *m, LifecycleEntry *p)
         lm_stop_failure(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_STOP, p->info.error.system_errno);
         return ARG_FAILED;
     }
-    p->stop_failure = false;
     p->info.stop_pending = true; p->deadline = now + 10000;
     lm_error(p, ARG_INSTANCE_STOPPING, ARG_BUSY, ARG_LIFECYCLE_STOP, p->info.error.system_errno);
     return ARG_OK;

@@ -93,9 +93,9 @@ typedef struct {
 
 typedef struct {
     bool pending;
-    bool all_programs_stopped; /* Includes resource cleanup, not just acceptance. */
+    bool all_programs_stopped; /* This request succeeded, including timely cleanup. */
     size_t targets, completed, failed;
-    ArgResult result; /* BUSY while pending; OK only after complete verification. */
+    ArgResult result; /* BUSY while pending; late termination does not erase failure. */
 } ArgLifecycleStopAll;
 
 /* Borrow the existing Manager and launch source until destroy. No new thread,
@@ -114,7 +114,10 @@ ArgResult arg_lifecycle_find(const ArgLifecycleManager *manager, ArgInstanceId i
  * Child/PID lookup errors are never successful termination. Repair an escaped
  * App using #20 and poll #17 before retrying Stop; no foreign Unit is stopped.
  * Duplicate pending requests return BUSY. Poll until completion or failure.
- * A 10-second observation deadline reports failure without assuming exit;
+ * A 10-second observation deadline requires verified exit AND cleanup before
+ * expiry. Late confirmation records STOP/ETIMEDOUT in info.stop even when
+ * the current instance is Exited/cleaned. Poll after expiry cannot prove an
+ * earlier completion time. Current observation is never a cached Stop failure;
  * explicit retry revalidates everything. Calls may perform bounded D-Bus I/O
  * and MUST be queued from TUI submit/pump to the existing backend worker.
  * Once accepted, Monitor allocation failure does not reject the operation:

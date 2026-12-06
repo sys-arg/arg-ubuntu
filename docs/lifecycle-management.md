@@ -44,10 +44,12 @@ TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 
 
 - 선택 Stop의 `ARG_OK`는 생명주기 모듈이 요청 또는 불확실한 전송의 관찰을 시작했다는 의미다.
 - `stop_accepted`는 실제 D-Bus 수락 응답이다. 수락만으로 종료를 확정하지 않는다.
-- `stop_pending` 동안 재전송하지 않는다. 10초 동안 완료를 확인하지 못하면 실패·불확실 상태로 남기고 명시적인 새 요청에서 재검증한다. 기존 systemd job을 취소하거나 종료 성공으로 간주하지 않는다.
+- `stop_pending` 동안 재전송하지 않는다. 10초가 되기 전에 실제 종료와 정리 완료까지 확인해야 해당 요청을 성공으로 확정한다. 기한 이후 첫 poll에서 종료가 확인돼도 요청은 STOP/ETIMEDOUT이며 현재 인스턴스는 Exited·정리 완료가 될 수 있다. 과거 종료 시점을 추정해 요청을 성공으로 바꾸지 않는다. 기존 systemd job은 취소하지 않으며 명시적인 새 요청에서 최신 대상을 재검증한다.
 - `ArgLifecycleInfo.stop`은 최신 비중복 Stop 시도의 결과다. `requested`로 시도 유무, `result=ARG_BUSY`로 진행, `ARG_OK`로 종료·정리 완료, 그 밖의 결과로 실패를 구분한다. 최종 `stage/system_errno/error`는 후속 관측 오류나 뒤늦은 자연 종료로 지워지지 않으며 해당 대상의 새 Stop 시도에서 초기화한다. 현재 상태 진단인 `info.stage/system_errno/error`와 구분해 읽는다.
+- 요청 기한과 실패 이력은 현재 상태를 덮지 않는다. 관측 오류가 회복돼 tracker·메인·cgroup이 다시 정상으로 확인되면 `get/find`와 Monitor 입력은 Running·현재 관측 진단을 게시하고 이전 요청의 실패만 `info.stop`에 유지한다. 실제 현재 조회 실패·정리 실패는 계속 Unknown·Cleanup Failed로 표시한다.
 - Stop All은 현재 레코드에서 종료와 정리가 확인된 항목만 제외하고 대상을 다시 구성한다. 안전한 대상부터 처리하며 미확인·실패 대상이 하나라도 남으면 전체 성공을 게시하지 않는다.
 - Stop All 결과는 해당 요청의 결과다. Controller가 요청 ID와 연결하고, 이후 새 실행이 있었다면 다음 Exit에서 새 Stop All을 요청해야 한다. 진행 중에는 새 Run을 수락하지 않는다.
+- Stop All의 `completed`는 그 요청에서 종료·정리를 기한 내 확인한 성공 대상 수다. `failed`에는 기한을 넘겨 실제 종료된 대상도 포함한다. 따라서 모든 대상의 현재 `cleanup_complete=true`여도 기존 요청의 `result=ARG_FAILED`·`all_programs_stopped=false`는 유지될 수 있다. 명시적인 새 Stop All은 이미 종료·정리된 대상을 제외하며, 남은 대상이 없으면 0개 대상으로 성공한다. 이전 개별 Stop의 실패 이력은 그대로 남는다.
 - Unit 교체·scope 샘플 오류 등으로 관찰이 중단돼도 10초 기한을 적용한다. 만료 시 pending을 해제하고 `info.stop`에 Stop/`ETIMEDOUT`과 마지막 백엔드 원인 오류를 보존한다. 이후 poll의 현재 관측 진단은 변할 수 있지만 요청의 최종 결과는 유지한다.
 - 종료 요청 추적과 Monitor 스냅샷 생성은 분리한다. 요청 전송 뒤 스냅샷 할당이 실패해도 Stop의 수락 결과와 `get/find`·`stop_all_status` 추적은 유지한다. `arg_lifecycle_scopes()`가 `ARG_UNAVAILABLE`을 반환하므로 Controller는 Monitor 게시 오류를 별도로 처리한다. `poll()`이 스냅샷 오류를 반환해도 이미 수락한 요청을 취소한 것으로 해석하지 않는다.
 
@@ -77,6 +79,8 @@ pidfd는 현재 cgroup 소속과 별개로 동일 메인의 수명을 관찰한�
 프로필 정리가 끝나면 #17의 기존 session 해제가 빈 launch 디렉터리를 정리한다. Lifecycle Manager와 Process Manager의 정리가 완료되기 전에는 Controller 잠금을 해제하거나 종료 성공을 게시하면 안 된다.
 
 메인 종료를 확인한 pidfd는 종료 증거를 값으로 보존한 뒤 닫고, 정리가 완료되면 프로필·launch 디렉터리 FD도 해제한다. 이후 반복 poll은 FD를 다시 열지 않는다. 종료 이력과 최초 실행 실패의 `launch_result`·`launch_errno`·`launch_stage`는 유지하며, `launch_stage`는 #17 `ArgLaunchStage` 값이다. Failed 실행의 원인을 정리 성공으로 덮지 않는다.
+
+Process Manager는 부모의 exec gate 등록·전송 실패 진단도 보존한다. 구조화된 자식측 pre-exec 실패 보고가 있으면 gate 중단보다 선행하는 해당 원인을 우선하며, 그 외에는 부모 gate 원인을 유지한다. 최신 Unit 관측 오류는 `cgroup_error`에 별도로 남기므로 최초 실행 실패와 구분해 조회한다.
 
 ## 현재 검증
 
@@ -121,6 +125,17 @@ Lifecycle 단위 및 Process/Lifecycle 결합 회귀의 ASan·UBSan·LeakSanitiz
 - [test_lifecycle_manager.c](../tests/test_lifecycle_manager.c): 9,999ms pending, 10,000ms timeout, 11,000ms 이후 지속 Unit·샘플 오류 및 추가 tracker·PID 오류에서 `info.stop`의 STOP/ETIMEDOUT과 원인 오류가 유지된다. 늦은 자연 종료도 실패 이력을 지우지 않으며 새 시도 대상만 초기화된다. 정상 Stop 완료의 ARG_OK도 확인했다.
 
 제품 클린 빌드·C 전체 17개·PTY 24개·CLI·검증 도구 3개 빌드, sanitizer 3개와 위 정적 분석을 통과했다. 실제 프로세스·pidfd·fork/exec·waitpid는 Linux 기능을 사용하며 Unit/cgroup 제어는 fixture다. 재리뷰어가 보고한 실제 WSLg 주요 시나리오 통과는 `eeb80c1` 대상의 독립 검증이며, 이번 세 수정의 라이브 실측으로 표시하지 않는다. 이번 수정본의 GUI·라이브 systemd/cgroup 및 Controller–TUI 인수는 미재실행이다. 실행 명령은 [PR 변경 기록](PR53.md#재리뷰-p2-3건-수정과-검증)에 남겼다.
+
+## 2차 재리뷰 수정 회귀
+
+`53b77dc2eae9475d7071346491171961adde8736` 대상 2차 재리뷰의 P2 두 건과 비차단 P3 진단을 수정했다. `lm_stop_deadline()`을 갱신 전과 완료 확정 전후에 적용해 늦은 증거·백엔드 조회·정리 I/O가 요청을 성공으로 바꾸지 않도록 했다. 과거 Stop 실패를 현재 상태에 적용하던 private 캐시는 제거하고 `info.stop`만 요청 이력을 소유하도록 했다. 공개 구조체 필드나 함수 시그니처는 추가하지 않았다.
+
+- 선택 Stop·Stop All 각각 9,999ms 완료 성공, 10,000ms 첫 완료 관측 실패, 10,100ms 실제 시험 메인 생존 후 종료·11,000ms 첫 후속 poll의 timeout을 확인했다. 기한을 넘긴 경우에도 현재 Exited·정리 완료는 유지된다. 확인 호출 안에서 시간이 기한을 넘는 fixture도 실패한다.
+- Stop All의 두 대상이 모두 늦게 끝나면 성공 0/실패 2, 하나는 기한 내 끝나고 다른 하나가 늦게 끝나면 성공 1/실패 1이다. 이후 현재 인스턴스가 모두 종료돼도 기존 요청은 실패이며, 명시적인 새 0대상 요청은 성공한다.
+- Unit 교체·샘플·PID 오류로 만료한 뒤 정상 관측을 회복하면 get/find에서 Running·메인 확인·현재 errno 0을 게시한다. 과거 timeout·원인 오류는 `info.stop`에 유지한다. Stop 전송 거부나 사전 검증 실패 이력도 정상 상태를 영구히 덮지 않는다.
+- 부모측 직접 자식 pidfd_open EACCES와 최초 Lifecycle poll의 Unit 조회 오류를 결합했다. FAILED/IDENTITY/EACCES 및 Lifecycle의 launch 진단이 회복·정리 후에도 유지된다. 기존 구조화된 자식측 setsid/exec 오류 우선순위도 회귀로 유지했다.
+
+Ubuntu 24.04.5 LTS ARM64 일반 사용자·GCC 13.3에서 제품 클린 빌드, C 17개·PTY 24개, CLI와 검증 도구 3개 빌드를 통과했다. Lifecycle 단위·결합·State의 ASan·UBSan·LeakSanitizer 및 Lifecycle·Process·State의 GCC `-fanalyzer -Werror`를 통과했다. 실제 프로세스와 pidfd를 사용하는 fixture 검증이며 GUI·라이브 User Manager 실측은 이번 수정본으로 재실행하지 않았다. 재리뷰어가 확인한 실제 WSLg 결과는 수정 전 `53b77dc` 대상 결과다.
 
 ## Ubuntu VM 실제 종료 검증
 
