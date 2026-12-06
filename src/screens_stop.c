@@ -120,25 +120,33 @@ void screens_stop_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Screen
     size_t row;
     const ArgInstanceView *selected = find_instance(ui, snapshot, &row);
     if (ui->page == SCREEN_STOP_CONFIRM) {
-        screen_choice(view, "Cancel");
-        screen_choice(view, selected && stop_available(ui, snapshot, selected) ?
-                      "Stop Instance" : "Stop Unavailable");
+        bool available = selected && stop_available(ui, snapshot, selected);
+        screen_choice(view, "Cancel", "Keep the program running");
+        screen_choice(view, available ? "Stop Instance" : "Stop Unavailable",
+                      available ? "Confirm termination" : "Termination cannot be requested");
+        if (selected) {
+            screen_line(view, "Stop %s #%zu?", screen_program_label(snapshot, selected->program),
+                        row + 1);
+            screen_text(view, "This stops the selected program and its managed processes. "
+                        "Unsaved work may be lost.");
+        }
     } else {
         size_t count = 0;
         for (size_t i = 0; i < snapshot->instance_count; ++i) {
             const ArgInstanceView *instance = &snapshot->instances[i];
             if (instance->termination_confirmed)
                 continue;
-            char line[192];
-            snprintf(line, sizeof(line), "%s: %s [%016" PRIx64 "%016" PRIx64 "]",
-                     screen_program_label(snapshot, instance->program), instance_state(instance->state),
-                     instance->id.words[0], instance->id.words[1]);
-            screen_choice(view, line);
-            ++count;
+            char label[160], description[96];
+            snprintf(label, sizeof(label), "%s #%zu",
+                     screen_program_label(snapshot, instance->program), ++count);
+            snprintf(description, sizeof(description), "%s | %s",
+                     instance->group == ARG_GROUP_AGENT ? "Agent" : "App",
+                     instance_state(instance->state));
+            screen_choice(view, label, description);
         }
-        screen_choice(view, "Back");
+        screen_back(view, "Return to main menu");
         if (!count)
-            screen_text(view, "No managed instances");
+            screen_text(view, "No managed programs are running.");
     }
     screen_request(view, "Stop request", &snapshot->stop_request, ui->stop_id);
     if (selected)

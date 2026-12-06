@@ -226,17 +226,17 @@ static void show_progress(const ArgTuiSnapshot *snapshot, ScreenView *view)
 static void show_targets(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
     const ArgSetupView *setup = &snapshot->setup;
-    screen_choice(view, "Install Selected");
-    screen_choice(view, "Install One");
+    screen_choice(view, "Install Selected", "Install the marked targets");
+    screen_choice(view, "Install One", "Install one marked target");
     for (size_t i = 0; i < setup->target_count; ++i) {
         const ArgSetupTargetView *row = &setup->targets[i];
         char title[160];
         bool selected = selected_index(ui, row->target) < ui->selected_count;
         snprintf(title, sizeof(title), "[%c] %s", selected && row->selectable ? 'x' : ' ',
                  target_label(snapshot, row->target));
-        screen_choice(view, title);
+        screen_choice(view, title, row->selectable ? "Toggle installation" : "Unavailable for installation");
     }
-    screen_choice(view, "Back");
+    screen_back(view, "Return to setup");
     screen_text(view, "Enter on a program or dependency toggles its selection. Install One requires one.");
     for (size_t i = 0; i < setup->target_count; ++i) {
         const ArgSetupTargetView *row = &setup->targets[i];
@@ -256,11 +256,11 @@ void screens_setup_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Scree
     const ArgSetupView *setup = &snapshot->setup;
     switch (ui->page) {
     case SCREEN_SETUP:
-        screen_choice(view, "Install All");
-        screen_choice(view, "Select Programs");
-        screen_choice(view, "Continue");
+        screen_choice(view, "Install All", "Install eligible missing programs");
+        screen_choice(view, "Select Programs", "Choose programs to install");
+        screen_choice(view, "Continue", "Use available programs");
         if (screens_setup_visible(setup))
-            screen_choice(view, "Installation Status");
+            screen_choice(view, "Installation Status", "Review installation progress");
         screens_setup_summary(ui, setup, view);
         break;
     case SCREEN_SETUP_SELECT:
@@ -272,11 +272,16 @@ void screens_setup_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Scree
             [SETUP_PROGRESS_RETRY] = "Retry",
             [SETUP_PROGRESS_REVIEW] = "Review Approval",
         };
+        static const char *const descriptions[] = {
+            [SETUP_PROGRESS_BACK] = "Return to previous menu",
+            [SETUP_PROGRESS_RETRY] = "Retry eligible targets",
+            [SETUP_PROGRESS_REVIEW] = "Review pending installation approval",
+        };
         for (size_t i = 0; ; ++i) {
             SetupProgressAction action = progress_action_at(ui, setup, i);
             if (action.kind == SETUP_PROGRESS_UNAVAILABLE)
                 break;
-            screen_choice(view, labels[action.kind]);
+            screen_choice(view, labels[action.kind], descriptions[action.kind]);
         }
         screens_setup_summary(ui, setup, view);
         show_progress(snapshot, view);
@@ -288,9 +293,9 @@ void screens_setup_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Scree
             static const char *const kinds[] = {
                 "License approval", "System package approval", "VS Code tar.gz fallback approval",
             };
-            screen_choice(view, "Decide Later");
-            screen_choice(view, "Approve");
-            screen_choice(view, "Decline");
+            screen_choice(view, "Decide Later", "Return to installation status");
+            screen_choice(view, "Approve", "Authorize this installation step");
+            screen_choice(view, "Decline", "Decline this installation step");
             screen_line(view, "%s: %s", kinds[approval->kind],
                         target_label(snapshot, approval->target));
             screen_text(view, approval->notice);

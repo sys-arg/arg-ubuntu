@@ -14,7 +14,7 @@
 
 #include "layout.h"
 #include "menu.h"
-#include "screens.h"
+#include "screens_internal.h"
 #include "theme.h"
 #include "tui.h"
 
@@ -25,10 +25,6 @@ typedef struct {
     bool follow_log;
     uint64_t log_top;
 } TuiState;
-
-static const char *const mode_names[] = {
-    "Full", "Standard", "Compact", "Narrow", "Scroll", "Minimal"
-};
 
 static const char *const help_lines[] = {
     "Arrow keys: move the menu selection",
@@ -84,39 +80,62 @@ static int draw_text(int row, int column, int columns, const char *text)
     return draw_text_n(row, column, columns, text, strlen(text));
 }
 
-static void draw_menu(const ArgLayout *layout, const TuiState *state)
+static void put(const ArgLayout *layout, int row, ThemeColor color, const char *text)
 {
-    if (layout->menu.height == 0) {
-        return;
-    }
-    if (state->in_menu_detail) {
-        arg_theme_row(layout->menu.row, layout->columns, 0);
-        draw_text(layout->menu.row, 0, layout->columns, "Esc: Back");
-        return;
-    }
+    arg_theme_use(color);
+    draw_text(row, layout->x, layout->width, text);
+}
 
-    int first = state->selected - layout->menu.height + 1;
-    if (first < 0) {
-        first = 0;
+static void rule(const ArgLayout *layout, int row)
+{
+    arg_theme_use(THEME_RULE);
+    mvhline(row, layout->x, ACS_HLINE, layout->width);
+}
+
+static void draw_choice(const ArgLayout *layout, size_t index, bool selected,
+                        const char *label, const char *description)
+{
+    if (index < layout->first_choice || index - layout->first_choice >= layout->visible_choices)
+        return;
+
+    int row = layout->menu.row + (int)(index - layout->first_choice) * layout->row_height;
+    arg_theme_use(selected ? THEME_SELECTED : THEME_NORMAL);
+    if (selected) {
+        for (int i = 0; i < layout->row_height; ++i)
+            mvhline(row + i, layout->x, ' ', layout->width);
+        if (layout->width > 2)
+            draw_text(row, layout->x, layout->width, "> ");
     }
-    for (int i = 0; i < layout->menu.height; ++i) {
-        int item = first + i;
-        int row = layout->menu.row + i;
-        bool selected = item == state->selected;
-        arg_theme_row(row, layout->columns, selected);
-        int used = draw_text(row, 0, layout->columns, arg_menu[item].name);
-        if (used + 2 < layout->columns) {
-            arg_theme_description(selected);
-            draw_text(row, used + 2, layout->columns - used - 2,
-                      arg_menu[item].description);
-        }
+    int label_width = layout->width;
+    if (layout->row_height == 1 && layout->description_x)
+        label_width = layout->description_x - 1;
+    int prefix = label_width > 2 ? 2 : 0;
+    draw_text(row, layout->x + prefix, label_width - prefix, label);
+
+    if (description && layout->description_x) {
+        arg_theme_use(selected ? THEME_SELECTED_DIM : THEME_DIM);
+        draw_text(row + layout->row_height - 1, layout->x + layout->description_x,
+                  layout->width - layout->description_x, description);
     }
+}
+
+static void menu_frame(const ArgLayout *layout, const char *title)
+{
+    if (layout->minimal || !layout->visible_choices)
+        return;
+
+    char line[96];
+    snprintf(line, sizeof(line), "%s%s", title, layout->first_choice ? "  [Up for more]" : "");
+    rule(layout, layout->menu.row - 2);
+    put(layout, layout->menu.row - 1, THEME_TITLE, line);
+    if (layout->more_choices)
+        put(layout, layout->footer - 1, THEME_DIM, "Down for more items");
 }
 
 static int content_rows(const ArgLayout *layout)
 {
-    return layout->activity.height > 1 ? layout->activity.height - 1 :
-           layout->activity.height;
+    return !layout->minimal && layout->activity.height > 0 ?
+           layout->activity.height - 1 : layout->activity.height;
 }
 
 static uint64_t last_log_page(const ArgActivityLog *log, int height)
@@ -137,117 +156,171 @@ static uint64_t displayed_log_top(const TuiState *state,
 }
 
 static void draw_log(const ArgLayout *layout, const TuiState *state,
-                     const ArgActivityLog *log, int row)
+                     const ArgActivityLog *log, int row, int height)
 {
     static const char *const levels[] = {"INFO", "WARN", "ERROR"};
-    int height = content_rows(layout);
     uint64_t end = arg_log_sequence(log);
     uint64_t oldest = end - arg_log_count(log);
     uint64_t top = displayed_log_top(state, log, height);
     for (int i = 0; i < height && top < end; ++i, ++top) {
         ArgLogEntry entry;
-        if (arg_log_read(log, top - oldest, &entry) != ARG_OK) {
+        if (arg_log_read(log, top - oldest, &entry) != ARG_OK)
             break;
-        }
         int used = 0;
-        if (layout->columns >= 32) {
+        if (layout->width >= 32) {
             char stamp[9] = "--:--:--";
             char prefix[20];
             struct tm local;
-            if (localtime_r(&entry.timestamp, &local)) {
+            if (localtime_r(&entry.timestamp, &local))
                 strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
-            }
             snprintf(prefix, sizeof(prefix), "%s %-5s ", stamp, levels[entry.level]);
-            used = draw_text(row + i, 0, layout->columns, prefix);
+            arg_theme_use(THEME_DIM);
+            used = draw_text(row + i, layout->x, layout->width, prefix);
         }
-        draw_text(row + i, used, layout->columns - used, entry.message);
+        arg_theme_use(THEME_NORMAL);
+        draw_text(row + i, layout->x + used, layout->width - used, entry.message);
     }
+}
+
+static void draw_header(const ArgLayout *layout, const Screens *screens,
+                        const ArgTuiSnapshot *snapshot, const char *title)
+{
+    char text[128], bar[101];
+    if (layout->minimal) {
+        snprintf(text, sizeof(text), "ARG / %s", title);
+        put(layout, 0, THEME_TITLE, text);
+        return;
+    }
+
+    bool tall = layout->rows >= 22;
+    put(layout, 0, THEME_TITLE, "ARG");
+    if (tall)
+        put(layout, 1, THEME_DIM, "Agent Resource Governor");
+    if (snapshot) {
+        const ArgPolicyWeightView *weight = &snapshot->weight;
+        const char *policy = weight->desired_known ?
+            screen_weight_name(weight->desired_selection.mode) : "Policy unknown";
+        snprintf(text, sizeof(text), "%s (%s) | Active Programs: %zu", policy,
+                 screen_weight_verification(weight->verification), screen_active_instances(snapshot));
+        put(layout, tall ? 3 : 1, THEME_NORMAL, text);
+
+        if (weight->desired_known && layout->rows >= 12) {
+            unsigned ratio = screen_agent_ratio(weight);
+            snprintf(text, sizeof(text), "Agent %u%% / App %u%%", ratio, 100 - ratio);
+            put(layout, tall ? 4 : 2, THEME_DIM, text);
+            screen_ratio_bar(bar, layout->width, ratio);
+            put(layout, tall ? 5 : 3, THEME_AGENT, bar);
+        }
+        if (tall)
+            put(layout, 6, THEME_NORMAL, screens_exit_status(screens, &snapshot->exit));
+    }
+    rule(layout, layout->activity.row - 1);
 }
 
 typedef struct {
-    int row;
-    int columns;
+    const ArgLayout *layout;
     size_t top;
-    size_t height;
 } ScreenViewport;
 
-static size_t feature_height(const ArgLayout *layout)
-{
-    int height = layout->activity.height + layout->menu.height;
-    return height > 1 ? (size_t)(height - 1) : (size_t)height;
-}
-
-static void draw_feature_row(void *context, size_t row, bool selected, bool description,
+static void draw_feature_row(void *context, size_t row, ThemeColor color,
                              const char *text, size_t bytes)
 {
     const ScreenViewport *viewport = context;
-    if (row < viewport->top || row - viewport->top >= viewport->height)
+    const ArgLayout *layout = viewport->layout;
+    if (row < viewport->top || row - viewport->top >= (size_t)layout->activity.height)
         return;
-    int y = viewport->row + (int)(row - viewport->top);
-    arg_theme_row(y, viewport->columns, selected);
-    if (description)
-        arg_theme_description(selected);
-    draw_text_n(y, 0, viewport->columns, text, bytes);
+    int y = layout->activity.row + (int)(row - viewport->top);
+    arg_theme_use(color);
+    int prefix = 0;
+    if (color == THEME_SELECTED) {
+        mvhline(y, layout->x, ' ', layout->width);
+        prefix = draw_text(y, layout->x, layout->width, "> ");
+    }
+    draw_text_n(y, layout->x + prefix, layout->width - prefix, text, bytes);
 }
 
-static void draw_feature(const ArgLayout *layout, const Screens *screens,
-                         const ArgTuiSnapshot *snapshot)
+static void draw_feature_choice(void *context, size_t index, bool selected,
+                                const char *label, const char *description)
 {
-    ScreenView measured = {.columns = (size_t)layout->columns};
-    screens_view(screens, snapshot, &measured);
-    size_t height = feature_height(layout);
-    ScreenViewport viewport = {
-        .row = layout->activity.row, .columns = layout->columns,
-        .top = screens_top(screens, &measured, height), .height = height,
-    };
-    ScreenView rendered = {.columns = measured.columns, .draw = draw_feature_row,
-                           .context = &viewport};
-    screens_view(screens, snapshot, &rendered);
-    if (layout->activity.height + layout->menu.height > 1) {
-        int footer = viewport.row + (int)height;
-        arg_theme_row(footer, layout->columns, 0);
-        draw_text(footer, 0, layout->columns, screens->page == SCREEN_SETUP ?
-                  "Enter: Choose  PgUp/PgDn: Scroll" : "Esc: Back  PgUp/PgDn: Scroll");
+    const ScreenViewport *viewport = context;
+    draw_choice(viewport->layout, index, selected, label, description);
+}
+
+static bool feature_has_log(ScreenPage page)
+{
+    switch (page) {
+    case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP: case SCREEN_WEIGHT:
+    case SCREEN_MONITOR: case SCREEN_STOP: case SCREEN_HELP:
+        return true;
+    default:
+        return false;
     }
 }
 
-static void draw_screen(const ArgLayout *layout, const TuiState *state,
-                        const ArgActivityLog *log, const ArgTuiSnapshot *snapshot,
-                        const Screens *screens)
+static ArgLayout draw_screen(int rows, int columns, const TuiState *state,
+                             const ArgActivityLog *log, const ArgTuiSnapshot *snapshot,
+                             const Screens *screens)
 {
+    bool feature = snapshot && screens->page != SCREEN_MAIN;
+    const char *title = state->in_menu_detail ? arg_menu[state->selected].name :
+                        screens_title(screens, snapshot);
+    ArgLayout layout = arg_layout_compute(rows, columns, 0, 0);
+    ScreenView measured = {.columns = (size_t)layout.width, .separate_menu = !layout.minimal};
+    if (feature) {
+        screens_view(screens, snapshot, &measured);
+        if (measured.separate_menu)
+            layout = arg_layout_compute(rows, columns, measured.choices, measured.selected);
+    } else if (!state->in_menu_detail) {
+        layout = arg_layout_compute(rows, columns, MENU_COUNT, (size_t)state->selected);
+    }
+
     erase();
-    char status[96];
-    snprintf(status, sizeof(status), "ARG / %s / %s",
-             snapshot ? screens_title(screens, snapshot) :
-             (state->in_menu_detail ? arg_menu[state->selected].name : "Main"),
-             mode_names[layout->mode]);
-    arg_theme_row(0, layout->columns, 0);
-    int used = draw_text(0, 0, layout->columns, status);
-    if (snapshot)
-        draw_text(0, used, layout->columns - used, screens_exit_status(screens, &snapshot->exit));
-
-    if (snapshot && screens->page != SCREEN_MAIN) {
-        draw_feature(layout, screens, snapshot);
-        refresh();
-        return;
-    }
-
-    int row = layout->activity.row;
-    if (layout->activity.height > 1) {
-        draw_text(row++, 0, layout->columns, state->in_menu_detail ?
-                  arg_menu[state->selected].name : "Activity Log");
-    }
-    if (!state->in_menu_detail) {
-        draw_log(layout, state, log, row);
-    } else if (state->selected == MENU_HELP) {
-        for (int i = 0; i < content_rows(layout) && state->help_top + i < HELP_COUNT; ++i) {
-            draw_text(row + i, 0, layout->columns, help_lines[state->help_top + i]);
+    draw_header(&layout, screens, snapshot, title);
+    if (snapshot && layout.rows < 22 && layout.activity.height > 1) {
+        const char *status = screens_exit_status(screens, &snapshot->exit);
+        if (*status) {
+            put(&layout, layout.activity.row++, THEME_NORMAL, status);
+            --layout.activity.height;
         }
-    } else if (content_rows(layout) > 0) {
-        draw_text(row, 0, layout->columns, "Feature unavailable");
     }
-    draw_menu(layout, state);
+    const char *footer = "Up/Down: Navigate | Enter: Select | Esc: Back | PgUp/PgDn: Scroll";
+    if (feature) {
+        ScreenViewport viewport = {.layout = &layout,
+            .top = screens_top(screens, &measured, (size_t)layout.activity.height)};
+        ScreenView rendered = {.columns = measured.columns, .separate_menu = measured.separate_menu,
+            .draw = draw_feature_row, .draw_choice = draw_feature_choice, .context = &viewport};
+        screens_view(screens, snapshot, &rendered);
+        if (!layout.minimal && feature_has_log(screens->page) && viewport.top == 0 &&
+            measured.rows < (size_t)layout.activity.height) {
+            int row = layout.activity.row + (int)measured.rows;
+            put(&layout, row++, THEME_TITLE, "ACTIVITY LOG");
+            TuiState tail = {.follow_log = true};
+            draw_log(&layout, &tail, log, row, layout.activity.height - (int)measured.rows - 1);
+        }
+        if (screens->page == SCREEN_CUSTOM)
+            footer = "Left/Right: Adjust | Enter: Apply | Esc: Cancel | PgUp/PgDn: Scroll";
+    } else if (!state->in_menu_detail) {
+        int row = layout.activity.row;
+        if (!layout.minimal && layout.activity.height)
+            put(&layout, row++, THEME_TITLE, "ACTIVITY LOG");
+        draw_log(&layout, state, log, row, content_rows(&layout));
+        for (int i = 0; i < MENU_COUNT; ++i)
+            draw_choice(&layout, (size_t)i, state->selected == i,
+                        arg_menu[i].name, arg_menu[i].description);
+        footer = "Up/Down: Navigate | Enter: Select | PgUp/PgDn: Scroll Log";
+    } else if (state->selected == MENU_HELP) {
+        for (int i = 0; i < layout.activity.height && state->help_top + i < HELP_COUNT; ++i)
+            put(&layout, layout.activity.row + i, THEME_NORMAL, help_lines[state->help_top + i]);
+        footer = "Esc: Back | PgUp/PgDn: Scroll";
+    } else if (layout.activity.height) {
+        put(&layout, layout.activity.row, THEME_NORMAL, "Feature unavailable");
+        footer = "Esc: Back";
+    }
+    menu_frame(&layout, title);
+    if (layout.footer >= 0)
+        put(&layout, layout.footer, THEME_DIM, footer);
     refresh();
+    return layout;
 }
 
 static void scroll_log(TuiState *state, const ArgActivityLog *log,
@@ -324,7 +397,7 @@ static bool handle_legacy_key(TuiState *state, const ArgLayout *layout,
             move_main(state, layout, log, key);
         }
     } else if (state->selected == MENU_HELP) {
-        scroll_help(state, content_rows(layout), key);
+        scroll_help(state, layout->activity.height, key);
     }
     return false;
 }
@@ -469,8 +542,7 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                 rendered_revision != revision) {
                 int rows, columns;
                 getmaxyx(stdscr, rows, columns);
-                layout = arg_layout_compute(rows, columns);
-                draw_screen(&layout, &state, log, snapshot, &screens);
+                layout = draw_screen(rows, columns, &state, log, snapshot, &screens);
                 rendered_sequence = arg_log_sequence(log);
                 rendered_revision = revision;
             }
@@ -478,8 +550,8 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                 int key = pending_key;
                 pending_key = ERR;
                 if (screens.page != SCREEN_MAIN)
-                    screens_key(&screens, snapshot, controller, key, (size_t)layout.columns,
-                                feature_height(&layout));
+                    screens_key(&screens, snapshot, controller, key, (size_t)layout.width,
+                                (size_t)layout.activity.height, !layout.minimal);
                 else if (screen_enter(key))
                     screens_open(&screens, state.selected);
                 else

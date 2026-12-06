@@ -1,35 +1,60 @@
 #include "layout.h"
 
-ArgLayout arg_layout_compute(int rows, int columns)
+ArgLayout arg_layout_compute(int rows, int columns, size_t choices, size_t selected)
 {
-    ArgLayout layout = {0};
-    layout.columns = columns > 0 ? columns : 0;
-    layout.mode = ARG_LAYOUT_MINIMAL;
-    if (rows <= 0 || columns <= 0) {
+    ArgLayout layout = {.minimal = true, .footer = -1, .row_height = 1};
+    if (rows <= 0 || columns <= 0)
+        return layout;
+
+    layout.rows = rows;
+    layout.columns = columns;
+    layout.minimal = rows < 8 || columns < 23;
+    layout.x = !layout.minimal && columns >= 28 ? 2 : 0;
+    layout.width = columns - 2 * layout.x;
+
+    if (layout.minimal) {
+        layout.activity.row = 1;
+        if (choices && rows > 1) {
+            layout.menu = (ArgRegion){rows - 1, 1};
+            layout.first_choice = selected < choices ? selected : choices - 1;
+            layout.visible_choices = 1;
+        } else if (rows >= 4) {
+            layout.footer = rows - 1;
+        }
+        layout.activity.height = rows - 1 - layout.menu.height - (layout.footer >= 0);
         return layout;
     }
 
-    if (columns >= 120 && rows >= 35) {
-        layout.mode = ARG_LAYOUT_FULL;
-    } else if (columns >= 80 && rows >= 24) {
-        layout.mode = ARG_LAYOUT_STANDARD;
-    } else if (columns >= 60 && rows >= 20) {
-        layout.mode = ARG_LAYOUT_COMPACT;
-    } else if (columns >= 40 && rows >= 15) {
-        layout.mode = ARG_LAYOUT_NARROW;
-    } else if (columns >= 32 && rows >= 11) {
-        layout.mode = ARG_LAYOUT_SCROLL;
+    layout.footer = rows - 1;
+    layout.activity.row = rows >= 22 ? 8 : rows >= 12 ? 5 : 2;
+    if (!choices) {
+        layout.activity.height = layout.footer - layout.activity.row;
+        return layout;
     }
 
-    layout.status.height = 1;
-    layout.menu.height = layout.mode < ARG_LAYOUT_SCROLL ? 6 : 1;
-    if (rows == 1) {
-        layout.menu.height = 0;
-    } else if (layout.mode == ARG_LAYOUT_SCROLL) {
-        layout.menu.height = 3;
-    }
-    layout.activity.row = layout.status.height;
-    layout.activity.height = rows - layout.status.height - layout.menu.height;
-    layout.menu.row = layout.activity.row + layout.activity.height;
+    int room = layout.footer - layout.activity.row - 3;
+    if (layout.width < 54 && rows >= 14 && room >= 3)
+        layout.row_height = 2;
+    if (layout.row_height == 2)
+        layout.description_x = 3;
+    else if (layout.width >= 43)
+        layout.description_x = layout.width >= 76 ? 26 : 22;
+
+    int capacity = (room - 1) / layout.row_height;
+    if (capacity < 1)
+        capacity = 1;
+    bool scroll = (size_t)capacity < choices && room >= 5;
+    if (scroll)
+        capacity = (room - 2) / layout.row_height;
+    layout.visible_choices = (size_t)capacity < choices ? (size_t)capacity : choices;
+    if (selected >= choices)
+        selected = choices - 1;
+    if (selected >= layout.visible_choices)
+        layout.first_choice = selected - layout.visible_choices + 1;
+    layout.more_choices = scroll && layout.first_choice + layout.visible_choices < choices;
+
+    layout.menu.height = (int)layout.visible_choices * layout.row_height;
+    layout.menu.row = layout.footer - layout.menu.height - scroll;
+    layout.activity.height = layout.menu.row - 2 - layout.activity.row;
     return layout;
 }

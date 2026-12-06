@@ -46,7 +46,22 @@ GitHub `dev`, 로컬 `origin/dev`, 통합 브랜치의 시작 HEAD가 모두 `4f
 - [src/controller.c](../src/controller.c)의 워커와 요청 게시에서 최신 Lifecycle 상태·오류·스냅샷 계약을 반영했다.
 - [tests/test_controller.c](../tests/test_controller.c)에서 정상 Scope·Running 복구와 이전 Stop 실패, 만료 시점의 실제 종료, 실패한 새 Stop All과 이전 배치, 수락 뒤 스냅샷 실패 및 가장 이른 실행 종료 경로를 검증한다.
 - [tests/test_pty_controller.py](../tests/test_pty_controller.py)와 [tests/Makefile](../tests/Makefile)에 재사용한 Controller–ncurses PTY 회귀 및 빌드 대상이 포함된다.
-- `dev` 대비 변경은 위 네 파일과 이 기록이다. 제품 진입점, 공용 헤더, 루트 Makefile 및 이미 병합된 백엔드 코드에는 diff가 없다.
+- UI 이식 전 기준 커밋 `aab460e`의 `dev` 대비 변경은 위 네 파일과 이 기록이다.
+
+## 데모 UI 이식
+
+기준 커밋 `aab460e601be3359e6ed03234bce669ea80db6f6` 위에 발표용 데모의 ncursesw 화면 구성을 이식했다. [Theme](../src/theme.c)과 [Layout](../src/layout.c)이 데모 팔레트, 두 칸 여백, 가로 구분선, 하단 메뉴와 선택 행 배경을 적용한다. 너비가 줄면 메뉴 설명을 다음 줄로 내리고, 높이가 줄면 현재 선택을 포함한 메뉴 구간을 표시한다. [TUI](../src/tui.c)는 헤더에 Desired 정책과 검증 상태, 관리 프로그램 수, 비율 막대를 표시한다.
+
+| 화면 | 렌더링과 제품 상태 |
+| --- | --- |
+| Main·Activity Log | 기존 메뉴 순서를 데모의 `SELECT A FEATURE` 패널에 배치한다. Activity Log는 제품의 심각도, 최신 이벤트 추적, 스크롤 위치와 셀 너비 기준 잘림을 유지한다. |
+| Run·Setup | Agent/App과 프로그램 선택 목록에 Registry 준비 상태를 표시한다. 본문에 요청 접수·완료, 탐색 진단과 설치 상태를 표시한다. 실제 MVP의 자동 설치 요청은 Controller에서 `Unsupported`로 처리한다. [Run](../src/screens_run.c) · [Setup](../src/screens_setup.c) |
+| Weight·Custom | 프리셋 설명과 데모의 비율 막대를 표시한다. Desired와 Applied, 진행·검증·복구 상태를 본문에 표시한다. Custom은 방향키로 편집하고 Enter로 제출하며 Esc로 취소한다. [Weight](../src/screens_weight.c) |
+| Monitor | 넓으면 그룹 표, 좁으면 그룹별 본문으로 표시한다. Running과 Monitored, CPU Usage, Active Memory, Observed CPU Share와 Applied CPUWeight를 기존 Controller View에서 읽는다. [Monitor 화면](../src/screens_monitor.c) |
+| Stop·Exit | 선택 목록에 표시 순번을 붙이고 상세 화면과 종료 요청은 실제 인스턴스 ID를 사용한다. 종료 확인의 기본 선택은 Cancel이다. Exit는 Stop All 진행, 일부 실패와 정리 대기를 표시한다. MVP의 Keep Programs 요청은 `Unsupported`로 처리한다. [Stop](../src/screens_stop.c) · [Exit](../src/screens_exit.c) |
+| Help | 데모의 주제 목록과 상세 화면을 이식하고 MVP의 실행 범위와 키 동작을 설명한다. 제품 헤더에는 `ARG` 이름을 사용한다. [Help](../src/help.c) |
+
+UI 이식 커밋의 변경 범위는 Theme, Layout, Menu, TUI, 기능별 화면, 회귀 테스트와 이 기록이다. 기준 커밋 대비 Controller·Controller View와 실행·정책·측정·생명주기 백엔드의 diff는 비어 있다.
 
 ## 검증 결과
 
@@ -74,6 +89,13 @@ make -f tests/Makefile tests/.build/verify_program_launch tests/.build/verify_ap
 - `src/controller.c`와 `tests/test_controller.c`는 `gcc -fanalyzer -Werror`를 통과했다. 전체 변경 경로와 diff를 #22 본문에 대조하고 `git diff --check`를 실행했다.
 - 격리된 소스 사본에서 `test_controller`, `test_lifecycle_manager`, `test_lifecycle_process`의 ASan·UBSan·LeakSanitizer가 통과했다. 빌드에는 `-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie`, 링크에는 `-fsanitize=address,undefined -no-pie`를 사용하고 `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` 및 `UBSAN_OPTIONS=halt_on_error=1`로 실행했다.
 - 샌드박스에서 Registry의 State I/O 초기화와 LeakSanitizer의 스레드 검사가 실패했다. 전체 회귀와 누수 검사는 샌드박스 밖 일반 사용자 권한으로 다시 실행해 통과했다.
+
+### UI 이식 검증
+
+- Ubuntu 24.04.4 LTS의 WSL2 일반 사용자 환경에서 기본 클린 빌드, C11 `-Wall -Wextra -Werror` 클린 빌드 및 `./arg --help`를 통과했다. 변경 UI 소스는 GCC `-fanalyzer`를 통과했다.
+- C 회귀 17/17개와 Python PTY 회귀 26/26개를 통과했다. Registry State I/O 초기화가 샌드박스에서 실패해 C 회귀를 승인된 일반 사용자 권한으로 다시 실행했다. 화면 PTY 16개를 격리 소스 사본의 ASan·UBSan 빌드에서도 통과했다.
+- 데모 바이너리의 `--ui-test`와 제품 화면 테스트를 별도 PTY에서 실행했다. 104×34와 48×15에서 팔레트, 정렬과 Main·Run·Weight·Custom·Monitor·Stop·Exit·Help·Activity Log를 대조했다. Stop 확인은 데모 소스와 제품 PTY로 비교했다. 데모는 임시 XDG 상태 경로에서 시작했으며 확인 화면에 진입할 관리 인스턴스가 없었다.
+- PTY 기대값은 화면 제목, 위치, 선택 문자와 ANSI 색상에 맞췄다. 요청 ID·진행·실패·완료 검사에 더해 Full/Compact 전환 시 메뉴 위치와 선택 보존을 확인했다. `git diff --check`를 통과했다.
 
 ## 알려진 백엔드 결함
 

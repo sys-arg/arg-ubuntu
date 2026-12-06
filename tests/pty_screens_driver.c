@@ -91,8 +91,6 @@ int __wrap_wrefresh(WINDOW *window)
     getmaxyx(window, rows, columns);
     fprintf(stderr, "FRAME %d %d\n", rows, columns);
     for (int row = 0; row < rows; ++row) {
-        chtype head = mvwinch(window, row, 0);
-        fputc(PAIR_NUMBER(head) == 2 || (head & A_REVERSE) ? '>' : '|', stderr);
         for (int col = 0; col < columns; ++col)
             fputc(mvwinch(window, row, col) & A_CHARTEXT, stderr);
         fputc('\n', stderr);

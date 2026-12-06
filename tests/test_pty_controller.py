@@ -51,7 +51,7 @@ class ControllerPtyTest(unittest.TestCase):
             os.close(read_end)
         self.addCleanup(self.process.stderr.close)
         self.addCleanup(self.finish)
-        self.read_until(b"ARG / Main / Standard")
+        self.read_until(b"SELECT A FEATURE")
 
     def finish(self):
         if self.process.poll() is None:
@@ -86,12 +86,12 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.master, b"\x1bOF\r")
         self.read_until(b"Stop All and Exit")
         os.write(self.master, b"\x1b")
-        self.read_until(b"Activity Log")
+        self.read_until(b"ACTIVITY LOG")
         os.write(self.commands, b"p")
         self.read_until(b"Exit pending")
         self.set_size(60, 20)
         self.process.send_signal(signal.SIGWINCH)
-        self.read_until(b"Compact")
+        self.read_until(b"SELECT A FEATURE")
         self.assertIsNone(self.process.poll())
         os.write(self.commands, b"f")
         self.read_until(b"artially complete")  # curses can reuse the first 'p' in 'pending'
@@ -99,7 +99,7 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.commands, b"c")
         # Enter the still-responsive Help screen while waiting for permission to close.
         os.write(self.master, b"\x1bOF\x1bOA\r")
-        self.read_until(b"Esc: Back")
+        self.read_until(b"How to launch managed programs")
         self.assertIsNone(self.process.poll())
         os.write(self.commands, b"x")
         self.expect_exit(b"released=0 restored=0 failed=0\n")
@@ -112,7 +112,7 @@ class ControllerPtyTest(unittest.TestCase):
         self.set_size(60, 20)
         self.process.send_signal(signal.SIGWINCH)
         os.write(self.commands, b"r")
-        self.read_until(b"ARG / Main / Compact")
+        self.read_until(b"SELECT A FEATURE")
         os.write(self.commands, b"k")
         self.expect_exit(b"released=1 restored=1 failed=0\n")
 
@@ -131,7 +131,7 @@ class ControllerPtyTest(unittest.TestCase):
     def test_input_and_resize_while_process_poll_is_blocked(self):
         self.start("process-poll", "tests/.build/test_controller")
         os.write(self.master, b"\r")
-        self.read_until(b"Agent\x1b[K")
+        self.read_until(b"SELECT A GROUP")
         os.write(self.master, b"\r")
         self.read_until(b"Installed / Ready")
         os.write(self.master, b"\r")
@@ -142,22 +142,22 @@ class ControllerPtyTest(unittest.TestCase):
 
         self.set_size(60, 20)
         self.process.send_signal(signal.SIGWINCH)
-        self.read_until(b"Compact")
+        self.read_until(b"SELECT AN AGENT")
         os.write(self.master, b"\x1b")
-        self.read_until(b"App\x1b[K")
+        self.read_until(b"Launch a desktop application")
         os.write(self.master, b"\r")
         self.read_until(b"Codex CLI")
         self.assertIsNone(self.process.poll())
 
         self.set_size(80, 24)
         self.process.send_signal(signal.SIGWINCH)
-        self.read_until(b"Standard")
+        self.read_until(b"SELECT AN AGENT")
         os.write(self.commands, b"r")
         self.read_until(b"Succeeded")
         os.write(self.master, b"\x1b")
-        self.read_until(b"Agent\x1b[K")
+        self.read_until(b"Launch a desktop application")
         os.write(self.master, b"\x1b")
-        self.read_until(b"Main / Standard")
+        self.read_until(b"Close ARG safely")
         os.write(self.master, b"\x1bOF\r")
         self.read_until(b"Stop All and Exit")
         os.write(self.master, b"\x1bOB\r")

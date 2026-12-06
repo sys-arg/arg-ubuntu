@@ -2,41 +2,48 @@
 
 static const struct {
     const char *title;
+    const char *description;
     const char *lines[5];
 } topics[] = {
-    {"Run", {
+    {"Run", "How to launch managed programs", {
         "Choose Agent or App, then choose a program. The Registry shows whether it is installed and Ready.",
-        "If a program is missing, confirm installation. The Controller resumes Run once it verifies Ready.",
+        "Run is available for Codex CLI and Google Chrome in the MVP. Automatic installation requires backend support.",
     }},
-    {"Weight", {
+    {"Weight", "Understand CPU allocation policies", {
         "Choose a preset or edit the Agent percentage in Custom. The App percentage is the remainder.",
         "Arrows adjust the draft from 1% to 99%. Enter submits it and Esc discards it.",
         "Desired is the saved policy. Applied is the last verified kernel value for each group.",
     }},
-    {"Monitor", {
+    {"Monitor", "Understand group resource statistics", {
         "All Groups shows both group readings. Agent Group and App Group show one group each.",
         "Running counts confirmed main processes. Monitored counts scopes with readable measurements.",
         "CPU Usage can exceed 100%. Observed CPU Share compares the groups over the same interval.",
         "Warm-up means the next sample is needed. Unavailable means a reading could not be confirmed.",
     }},
-    {"Stop", {
+    {"Stop", "How program termination works", {
         "Choose the managed instance by its execution ID, then confirm. Cancel is selected initially.",
         "The confirmation closes if its instance disappears or termination is confirmed.",
         "An accepted Stop request is followed by Controller updates about actual termination.",
     }},
-    {"Exit", {
-        "Keep Programs leaves managed programs running. Stop All and Exit waits for confirmed termination.",
+    {"Exit", "Understand safe exit options", {
+        "Stop All and Exit waits for confirmed termination. Keep Programs requires backend support.",
         "Cancel returns to Main. A failed exit shows the reason and can be retried.",
     }},
-    {"Installation", {
-        "Setup can install all eligible targets, install selected programs, or continue with the current setup.",
+    {"Installation and Setup", "Manage required applications", {
+        "Setup requires automatic installation support. Install programs separately for the MVP.",
         "xterm is a separate dependency for Agents. License, system package and VS Code fallback approvals are separate.",
         "The host terminal handles authentication. Retry starts a new installation request with fresh approvals.",
     }},
-    {"Keys and Activity Log", {
+    {"Keyboard and Display", "Navigation and responsive layout", {
         "Arrow keys move the selection. Enter opens or confirms it. Esc goes back.",
         "Page Up and Page Down scroll content. Home and End go to the first or last item.",
-        "On Main, Page Up and Page Down scroll the Activity Log. The last page follows new events.",
+        "On the main menu, Page Up and Page Down scroll the Activity Log. The last log page follows new events.",
+    }},
+    {"About ARG", "Project and system information", {
+        "Agent Resource Governor",
+        "Kyungpook National University ELEC462 System Programming. C11, Linux cgroup v2, "
+        "systemd user manager, sd-bus and ncursesw.",
+        "Designed for Ubuntu 24.04 LTS on Linux, VM or WSL2 with systemd and a Linux GUI display.",
     }},
 };
 
@@ -47,14 +54,15 @@ void screens_help_view(const Screens *ui, ScreenView *view)
 {
     if (ui->page == SCREEN_HELP) {
         for (size_t i = 0; i < sizeof(topics) / sizeof(*topics); ++i)
-            screen_choice(view, topics[i].title);
-        screen_choice(view, "Back");
+            screen_choice(view, topics[i].title, topics[i].description);
+        screen_back(view, "Return to main menu");
         return;
     }
-    screen_text(view, topics[ui->help_topic].title);
+    screen_heading(view, topics[ui->help_topic].title);
     for (size_t i = 0; i < sizeof(topics[0].lines) / sizeof(*topics[0].lines); ++i)
         screen_text(view, topics[ui->help_topic].lines[i]);
-    screen_text(view, "Esc or Enter: Back");
+    if (view->separate_menu)
+        screen_back(view, "Return to help topics");
 }
 
 void screens_help_action(Screens *ui, bool back)
