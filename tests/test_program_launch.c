@@ -38,6 +38,7 @@ static pid_t unreadable_pid;
 static pid_t reentered_pid;
 static pid_t outside_pid;
 static bool move_during_pin, pin_into_scope;
+static bool fail_gate_pidfd;
 static const char *outside_group = "/second-escape";
 static ArgRegistryProgram registry_program;
 
@@ -57,11 +58,16 @@ long process_syscall(long number, ...)
     if (number == SYS_pidfd_open) {
         pid_t pid = va_arg(args, pid_t); int flags = va_arg(args, int);
         va_end(args);
+        if (fail_gate_pidfd) { fail_gate_pidfd = false; errno = EACCES; return -1; }
         long fd = syscall(number, pid, flags);
         if (fd >= 0 && move_during_pin) {
-            move_during_pin = false;
-            if (pin_into_scope) reentered_pid = pid;
-            else outside_pid = pid;
+            ArgSessionPid current; struct stat target;
+            if (inspect_process(pid, &current) == ARG_OK && stat(payload, &target) == 0 &&
+                current.executable_device == target.st_dev && current.executable_inode == target.st_ino) {
+                move_during_pin = false;
+                if (pin_into_scope) reentered_pid = pid;
+                else outside_pid = pid;
+            }
         }
         return fd;
     }
@@ -207,7 +213,7 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *manager, const char *name,
     strcpy(out->description, p->info.scope.description);
     strcpy(out->slice, p->info.group == ARG_GROUP_AGENT ? "arg-agent.slice" : "arg-app.slice");
     strcpy(out->active_state, "active");
-    strcpy(out->control_group, wrong_membership ? "/another-scope" : identity.cgroup);
+    strcpy(out->control_group, wrong_membership && p->info.group == ARG_GROUP_APP ? "/another-scope" : identity.cgroup);
     out->invocation_id[0] = 1;
     return ARG_CGROUP_OK;
 }
@@ -268,6 +274,7 @@ static int fake_runner(int argc, char **argv)
         __real_execve(argv[first], arguments, environ);
         _exit(127);
     }
+    if (getenv("ARG_LAUNCH_TEST_DETACH")) return 0;
     int status;
     while (waitpid(pid, &status, 0) < 0) assert(errno == EINTR);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -680,9 +687,9 @@ static void test_retired_pidfd(void)
     unsigned before = descriptors();
     assert(kill(stopped.main_pid, SIGTERM) == 0); /* Confirmed owned test payload. */
     stopped = wait_state(app, ARG_INSTANCE_FAILED);
-    assert(stopped.child_reaped && descriptors() == before - 1);
+    assert(stopped.child_reaped && descriptors() == before - 2); /* Main and launch-root FDs. */
     for (unsigned i = 0; i < 4; ++i) assert(arg_process_poll(fixture) == ARG_OK);
-    assert(descriptors() == before - 1);
+    assert(descriptors() == before - 2);
     ArgProcessInfo running;
     assert(arg_process_find(fixture, agent, &running) == ARG_OK && running.state == ARG_INSTANCE_RUNNING);
     assert(arg_process_count(fixture) == 2 && arg_process_destroy(fixture) == ARG_BUSY);
@@ -724,6 +731,7 @@ int main(int argc, char **argv)
 {
     if (!strcmp(argv[0], "/usr/bin/systemd-run")) return fake_runner(argc, argv);
     if (getenv("ARG_LAUNCH_TEST_PAYLOAD") && !strcmp(argv[0], getenv("ARG_LAUNCH_TEST_PAYLOAD"))) {
+        if (getenv("ARG_LAUNCH_TEST_QUICK_EXIT")) return 0;
         if (getenv("ARG_LAUNCH_TEST_FLATTEN")) {
             char *end = argv[argc - 1] + strlen(argv[argc - 1]);
             for (char *at = argv[0]; at < end; ++at) if (!*at) *at = ' ';

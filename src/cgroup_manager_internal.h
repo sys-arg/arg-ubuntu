@@ -32,4 +32,11 @@ ArgCgroupResult arg_cgroup_confirm_absence(ArgCgroupManager *manager,
                                           ArgCgroupError *error);
 bool arg_cgroup_slice_start_pending(const ArgCgroupManager *manager);
 
+/* #21 read-only completion proof for a registered launch scope. Requires the
+ * original name/description/slice and, once observed, its InvocationID and
+ * kernel identity. OK means inactive/removed Unit plus absent/empty kernel
+ * scope, rechecked against recreation. Never interprets lookup failure as exit. */
+ArgCgroupResult arg_cgroup_confirm_scope_end(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, ArgCgroupError *error);
+
 #endif
