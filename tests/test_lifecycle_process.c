@@ -108,6 +108,66 @@ static void failed_launch_proof(void)
     fixture = NULL; fail_exec = false;
 }
 
+static void unobserved_invocation(bool failed)
+{
+    create_manager(); ArgLifecycleManager *m = lifecycle();
+    assert(setenv(failed ? "ARG_LAUNCH_TEST_RUNNER_FAIL" : "ARG_LAUNCH_TEST_QUICK_EXIT", "1", 1) == 0);
+    ArgInstanceId id; ArgProcessInfo error, before;
+    assert(launch("chrome", 7, &id, &error) == ARG_OK);
+    assert(arg_process_find(fixture, id, &before) == ARG_OK && !before.main_pid);
+    siginfo_t ended;
+    assert(waitid(P_PID, (id_t)before.child_pid, &ended, WEXITED | WNOWAIT) == 0);
+    /* First Process poll occurs only AFTER the synchronous root is dead. */
+    ArgLifecycleInfo v = lifecycle_wait(m, id, true);
+    assert(!v.main_pid && v.cleanup_complete && !v.stop.requested);
+    assert(v.state == (failed ? ARG_INSTANCE_FAILED : ARG_INSTANCE_EXITED));
+    ArgProcessInfo source;
+    assert(arg_process_find(fixture, id, &source) == ARG_OK && source.invocation_exited);
+    assert(source.child_reaped && WIFEXITED(source.child_wait_status));
+    assert(WEXITSTATUS(source.child_wait_status) == (failed ? 42 : 0));
+    assert(access(before.profile, F_OK) < 0);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).all_programs_stopped);
+    assert(arg_lifecycle_destroy(m) == ARG_OK && arg_process_destroy(fixture) == ARG_OK);
+    fixture = NULL;
+    unsetenv(failed ? "ARG_LAUNCH_TEST_RUNNER_FAIL" : "ARG_LAUNCH_TEST_QUICK_EXIT");
+}
+
+static void unobserved_live_profile(void)
+{
+    int previous; assert(prctl(PR_GET_CHILD_SUBREAPER, &previous) == 0);
+    assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    create_manager(); ArgLifecycleManager *m = lifecycle();
+    assert(setenv("ARG_LAUNCH_TEST_DETACH", "1", 1) == 0);
+    ArgInstanceId id; ArgProcessInfo error, root;
+    assert(launch("chrome", 7, &id, &error) == ARG_OK);
+    assert(arg_process_find(fixture, id, &root) == ARG_OK);
+    siginfo_t ended; assert(waitid(P_PID, (id_t)root.child_pid, &ended, WEXITED | WNOWAIT) == 0);
+    pid_t payload_pid = 0; struct stat target; assert(stat(payload, &target) == 0);
+    for (unsigned i = 0; i < 300 && !payload_pid; ++i) {
+        size_t count; pid_t *pids = members(lookup(root.scope.name), &count);
+        for (size_t n = 0; n < count; ++n) {
+            ArgSessionPid native;
+            if (inspect_process(pids[n], &native) == ARG_OK && native.executable_inode == target.st_ino &&
+                native.executable_device == target.st_dev) payload_pid = pids[n];
+        }
+        free(pids); if (!payload_pid) delay();
+    }
+    assert(payload_pid > 0); force_missing = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    ArgLifecycleInfo v;
+    assert(arg_lifecycle_find(m, id, &v) == ARG_OK && !v.termination_confirmed);
+    assert(v.state == ARG_INSTANCE_UNKNOWN && !v.main_pid);
+    assert(kill(payload_pid, 0) == 0 && access(root.profile, F_OK) == 0);
+    assert(arg_lifecycle_destroy(m) == ARG_BUSY);
+    int fd = open(finish, O_CREAT | O_WRONLY | O_CLOEXEC, 0600); assert(fd >= 0); close(fd);
+    int status; assert(waitpid(payload_pid, &status, 0) == payload_pid);
+    (void)lifecycle_wait(m, id, true);
+    assert(arg_lifecycle_destroy(m) == ARG_OK && arg_process_destroy(fixture) == ARG_OK);
+    fixture = NULL; assert(unlink(finish) == 0); force_missing = false;
+    unsetenv("ARG_LAUNCH_TEST_DETACH");
+    assert(prctl(PR_SET_CHILD_SUBREAPER, previous) == 0);
+}
+
 static void reentry_selected_stop(void)
 {
     create_manager(); ArgLifecycleManager *m = lifecycle(); wrong_membership = true;
@@ -123,7 +183,7 @@ static void reentry_selected_stop(void)
     unsigned before = descriptors();
     assert(arg_lifecycle_stop(m, app) == ARG_OK);
     (void)lifecycle_wait(m, app, true);
-    assert(kill(a.main_pid, 0) == 0 && descriptors() == before - 4);
+    assert(kill(a.main_pid, 0) == 0 && descriptors() == before - 5);
     ArgLifecycleInfo other;
     assert(arg_lifecycle_find(m, agent, &other) == ARG_OK && !other.termination_confirmed);
     assert(other.state == ARG_INSTANCE_RUNNING && other.main_pid_confirmed);
@@ -155,6 +215,8 @@ int main(int argc, char **argv)
     unsigned before = descriptors();
     escaped_natural_exit(false, false); escaped_natural_exit(true, false);
     escaped_natural_exit(true, true); failed_launch_proof(); reentry_selected_stop();
+    unobserved_invocation(false); unobserved_invocation(true);
+    unobserved_live_profile();
     assert(descriptors() == before);
     errno = 0; assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
     assert(nftw(scratch, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0);

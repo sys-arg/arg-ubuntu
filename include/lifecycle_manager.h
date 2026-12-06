@@ -31,6 +31,8 @@ typedef struct {
      * a reaped pre-exec failure with no observed main. */
     bool main_exited;
     bool payload_not_started;
+    bool invocation_exited; /* Owner's registered synchronous launch-root proof;
+                             * requires reaping/start time and no observed main. */
     bool scope_confirmed;
     ArgCgroupUnit scope;
     uint64_t scope_generation;
@@ -52,6 +54,14 @@ typedef enum {
     ARG_LIFECYCLE_NONE, ARG_LIFECYCLE_TRACKER, ARG_LIFECYCLE_PID,
     ARG_LIFECYCLE_SCOPE, ARG_LIFECYCLE_STOP, ARG_LIFECYCLE_CLEANUP
 } ArgLifecycleStage;
+
+typedef struct {
+    bool requested;
+    ArgResult result;
+    ArgLifecycleStage stage;
+    int system_errno;
+    ArgCgroupError error;
+} ArgLifecycleStopResult;
 
 typedef struct {
     ArgInstanceId id;
@@ -76,6 +86,9 @@ typedef struct {
     bool termination_confirmed;
     bool cleanup_complete;
     ArgCgroupError error;
+    /* Latest Stop attempt, independent of current observation errors. A final
+     * failure (including timeout) remains until the next non-duplicate Stop. */
+    ArgLifecycleStopResult stop;
 } ArgLifecycleInfo;
 
 typedef struct {

@@ -14,9 +14,11 @@
 
 기존 Controller의 단일 백엔드 워커가 Registry, Cgroup Manager, Resource Controller, Process Manager 및 Lifecycle Manager를 직렬로 사용한다. 별도 스레드나 D-Bus Manager를 만들지 않는다. 직접 자식의 `waitpid()`는 #17의 `arg_process_poll()`만 담당한다. Lifecycle Manager는 pidfd로 실제 메인 종료를 관찰하며 자식을 회수하거나 PID에 신호를 보내지 않는다.
 
-[lifecycle_process_adapter.h](../include/lifecycle_process_adapter.h)는 #17의 `ArgProcessInfo`를 복사한다. 수정된 PR #50이 병합된 dev의 Process Manager가 필요하며 이전 미수정 #17에 연결하면 안 된다. 기본 제품은 어댑터를 포함하지 않고도 빌드되지만 Controller 연동에는 이 계약을 사용한다.
+[lifecycle_process_adapter.h](../include/lifecycle_process_adapter.h)는 #17의 `ArgProcessInfo`를 복사한다. 수정된 PR #50이 병합된 dev에 이번 PR의 실행 소유자 증거 필드를 더한 Process Manager를 사용한다. 기본 제품은 어댑터를 포함하지 않고도 빌드되지만 Controller 연동에는 같은 헤더로 재빌드한 모듈을 사용한다.
 
-일반 tracker의 Exited나 Failed 값은 메인 종료 증거가 아니다. `ArgLifecycleObservation.main_exited`는 같은 메인 PID/start time에 대한 실행 소유자의 명시적인 종료 증거이며, `payload_not_started`는 메인이 관측되지 않은 회수된 pre-exec 실패를 뜻한다. 어댑터는 수정된 #17이 자체 pidfd 종료를 확인한 CHILD 단계의 terminal 레코드, 또는 runner가 exec되지 못한 구조화된 실패만 이 사실로 변환한다. 테스트용 대체 source도 동일한 증거 책임을 지며 단순 상태값에서 임의로 증거를 만들면 안 된다.
+일반 tracker의 Exited나 Failed 값은 메인 종료 증거가 아니다. `ArgLifecycleObservation.main_exited`는 같은 메인 PID/start time에 대한 실행 소유자의 명시적인 종료 증거다. 어댑터는 Process Manager가 자체 메인 pidfd 종료를 확인한 CHILD 단계의 terminal 레코드만 이 사실로 변환한다. `payload_not_started`는 등록 gate 미해제 또는 구조화된 pre-exec 실패 이후 자식 회수 증거이며 실행 소유자가 직접 제공한다. 테스트용 대체 source도 동일한 증거 책임을 지며 단순 상태값에서 임의로 증거를 만들면 안 된다.
+
+첫 Process poll 전에 동기 실행이 끝나 메인 PID를 한 번도 관측하지 못한 경우에는 실행 소유자의 `invocation_exited`를 사용한다. Process Manager는 exec gate 해제 전에 직접 자식 pidfd와 UID/start time을 고정한다. 해당 커널 종료, waitpid 회수, 정상 wait 종료 상태, runner exec 확인과 오류 파이프 EOF가 모두 있어야 이 증거를 제공한다. [systemd 255의 `--scope` 동기 실행 계약](https://www.freedesktop.org/software/systemd/man/255/systemd-run.html)을 사용하는 고정 실행에 한정하며, 신호로 끝난 runner 또는 이미 알려진 메인의 수명을 대신 증명하지 않는다. Lifecycle은 이 경로에서 등록 전용 프로필이 사용 중이지 않은지도 확인한다. 미관측 Chrome이 프로필을 사용 중이면 Unknown을 유지한다. 빈 scope나 tracker 상태만으로 이 증거를 생성하지 않는다.
 
 TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 기다리면 안 된다. 해당 작업은 기존 백엔드 워커에 전달한다.
 
@@ -43,17 +45,17 @@ TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 
 - 선택 Stop의 `ARG_OK`는 생명주기 모듈이 요청 또는 불확실한 전송의 관찰을 시작했다는 의미다.
 - `stop_accepted`는 실제 D-Bus 수락 응답이다. 수락만으로 종료를 확정하지 않는다.
 - `stop_pending` 동안 재전송하지 않는다. 10초 동안 완료를 확인하지 못하면 실패·불확실 상태로 남기고 명시적인 새 요청에서 재검증한다. 기존 systemd job을 취소하거나 종료 성공으로 간주하지 않는다.
-- Stop 사전 검증 실패와 오류 원인은 이후 상태 조회가 회복돼도 보존한다. 실제 종료가 확인되거나 새 Stop 요청이 수락된 뒤 해제한다.
+- `ArgLifecycleInfo.stop`은 최신 비중복 Stop 시도의 결과다. `requested`로 시도 유무, `result=ARG_BUSY`로 진행, `ARG_OK`로 종료·정리 완료, 그 밖의 결과로 실패를 구분한다. 최종 `stage/system_errno/error`는 후속 관측 오류나 뒤늦은 자연 종료로 지워지지 않으며 해당 대상의 새 Stop 시도에서 초기화한다. 현재 상태 진단인 `info.stage/system_errno/error`와 구분해 읽는다.
 - Stop All은 현재 레코드에서 종료와 정리가 확인된 항목만 제외하고 대상을 다시 구성한다. 안전한 대상부터 처리하며 미확인·실패 대상이 하나라도 남으면 전체 성공을 게시하지 않는다.
 - Stop All 결과는 해당 요청의 결과다. Controller가 요청 ID와 연결하고, 이후 새 실행이 있었다면 다음 Exit에서 새 Stop All을 요청해야 한다. 진행 중에는 새 Run을 수락하지 않는다.
-- Unit 교체·scope 샘플 오류 등으로 관찰이 중단돼도 10초 기한을 적용한다. 만료 시 pending을 해제하고 Stop/`ETIMEDOUT`으로 기록하며 `error`에는 마지막 백엔드 오류를 보존한다.
+- Unit 교체·scope 샘플 오류 등으로 관찰이 중단돼도 10초 기한을 적용한다. 만료 시 pending을 해제하고 `info.stop`에 Stop/`ETIMEDOUT`과 마지막 백엔드 원인 오류를 보존한다. 이후 poll의 현재 관측 진단은 변할 수 있지만 요청의 최종 결과는 유지한다.
 - 종료 요청 추적과 Monitor 스냅샷 생성은 분리한다. 요청 전송 뒤 스냅샷 할당이 실패해도 Stop의 수락 결과와 `get/find`·`stop_all_status` 추적은 유지한다. `arg_lifecycle_scopes()`가 `ARG_UNAVAILABLE`을 반환하므로 Controller는 Monitor 게시 오류를 별도로 처리한다. `poll()`이 스냅샷 오류를 반환해도 이미 수락한 요청을 취소한 것으로 해석하지 않는다.
 
 ## 종료 확인과 상태 의미
 
 `termination_confirmed`는 다음 조건을 함께 확인한 뒤 게시한다.
 
-1. 확인한 메인 pidfd의 종료 상태 또는 신뢰된 실행 소유자가 제공한 동일 메인의 명시적 종료 증거. 관측 메인이 없는 pre-exec 실패는 명시적인 미실행 증거와 자식 회수를 요구한다.
+1. 확인한 메인 pidfd의 종료 상태 또는 신뢰된 실행 소유자가 제공한 동일 메인의 명시적 종료 증거. 관측 메인이 없는 경로는 명시적인 미실행 증거 또는 위 동기 실행 종료 증거와 등록 전용 프로필 미사용 확인을 요구한다.
 2. 해당 직접 자식의 회수.
 3. 원래 ARG scope의 커널 점유와 PID 목록이 비었거나 디렉터리가 제거됨.
 4. Unit이 비활성이거나 제거됨. 제거는 명시적인 D-Bus `GetUnit`의 `NoSuchUnit` 응답으로 확인한다.
@@ -68,7 +70,9 @@ pidfd는 현재 cgroup 소속과 별개로 동일 메인의 수명을 관찰한�
 
 [state_manager.c](../src/state_manager.c)는 #17이 만든 `arg/launch-<인스턴스ID>/profile`만 다룬다. 실행 레코드가 살아 있을 때 사용자 소유의 비공개 디렉터리를 파일 디스크립터로 고정한다.
 
-종료가 확인된 뒤에도 같은 UID 프로세스의 명령행에서 프로필 사용 여부를 확인한다. 조회가 불가능하거나 사용 중이면 삭제하지 않고 Cleanup Failed를 게시한다. 삭제는 디렉터리 FD를 기준으로 수행하며 심볼릭 링크를 따라가거나 다른 파일시스템을 순회하지 않는다. 경로가 교체됐으면 삭제를 거부한다. 일반 Chrome 프로필·사용자 문서·외부 프로세스는 대상이 아니다.
+종료가 확인된 뒤에도 같은 UID 프로세스의 명령행에서 프로필 사용 여부를 확인한다. 조회가 불가능하거나 사용 중이면 삭제하지 않고 Cleanup Failed를 게시한다. 삭제는 디렉터리 FD를 기준으로 수행하며 심볼릭 링크를 따라가거나 다른 파일시스템을 순회하지 않는다. 등록된 절대 runtime/arg/launch 경로를 다시 열어 고정된 launch와 profile의 device·inode·UID 및 비공개 권한을 대조한다. 사용 여부 조회 전후와 삭제 단계에서 바인딩을 재확인하며 불일치 시 ESTALE로 거절한다. launch 전체 이동 및 원래 위치의 교체는 이동 원본·교체본 모두 보존한다. 일반 Chrome 프로필·사용자 문서·외부 프로세스는 대상이 아니다.
+
+`arg_state_profile_unused()`는 동일 등록 경로와 프로필 사용 여부의 읽기 전용 검증이며 삭제하거나 PID 종료 증거를 만들지 않는다. private profile이 없는 Agent는 NULL로 전달한다.
 
 프로필 정리가 끝나면 #17의 기존 session 해제가 빈 launch 디렉터리를 정리한다. Lifecycle Manager와 Process Manager의 정리가 완료되기 전에는 Controller 잠금을 해제하거나 종료 성공을 게시하면 안 된다.
 
@@ -81,8 +85,8 @@ Ubuntu 24.04 ARM64 컨테이너의 일반 사용자, GCC 13에서 C11·`-Wall -W
 - 실제 `fork`·pidfd와 지정된 소유자의 `waitpid`를 사용해 자연 종료, 선택 Stop, Stop All 실패·재시도, 중복 요청, 회수 전 좀비 상태, 외부 자식 보호와 메모리 할당 실패를 확인했다.
 - D-Bus fixture와 테스트용 cgroup 파일로 Unit 상태·InvocationID·커널 점유·조회 권한·타임아웃을 대조했다. 실제 커널 오류를 주입한 결과로 간주하지 않는다.
 - 프로필 사용 중 삭제 거부, 경로 교체 거부와 외부 파일을 가리키는 심볼릭 링크의 안전한 정리를 확인했다.
-- Lifecycle·State Manager의 ASan·UBSan·누수 검사와 Lifecycle·State·수정 Cgroup Manager의 GCC `-fanalyzer -Werror` 검사를 수행했다.
-- PR #50 고정 헤더에 대한 Process Manager 어댑터의 컴파일 호환성을 확인했다. 이 검사는 실제 제품 통합 성공을 의미하지 않는다.
+- Lifecycle 단위·Process/Lifecycle 결합·State의 ASan·UBSan·누수 검사를 수행했다. 1차 수정의 Lifecycle·State·Cgroup 분석에 더해 재리뷰 수정에서는 Lifecycle·State·Process·Session의 GCC `-fanalyzer -Werror`를 통과했다.
+- PR #50 병합 기반에 이번 실행 소유자 증거 필드를 추가한 Process Manager 어댑터를 결합 검증했다. 이 검사는 실제 GUI 통합 인수 성공을 의미하지 않는다.
 
 실제 VM용 선택 검증 도구는 [verify_lifecycle.c](../tests/verify_lifecycle.c)다. GUI 자연 종료에는 자기 부모 검증기가 실행한 Chrome PID/start time·UID·프로필·창 소유자를 다시 확인하고 `WM_DELETE_WINDOW`를 보내는 테스트 전용 보조 코드를 실행 파일에 포함한다. 제품 코드에서 해당 동작을 사용하지 않는다.
 
@@ -96,7 +100,7 @@ make -f tests/Makefile clean
 make -f tests/Makefile test CFLAGS='-std=c11 -Wall -Wextra -Werror'
 ```
 
-## 리뷰 수정 회귀
+## 1차 리뷰 수정 회귀
 
 2026-12-06 KST에 `d7ffe0a` 대상 Request Changes의 P2 4건과 P3 3건을 수정했다. 공개 조회/제어 함수는 유지하며, source의 종료 증거와 실패 진단 필드 및 수락 뒤 스냅샷 실패 계약을 보완했다.
 
@@ -107,6 +111,16 @@ make -f tests/Makefile test CFLAGS='-std=c11 -Wall -Wextra -Werror'
 - [verify_lifecycle.c](../tests/verify_lifecycle.c)는 개별 재편입 실패를 해당 PID·단계·errno로 기록하고 다른 인스턴스의 관측을 계속한다. 전체 Process Manager poll 실패와 개별 복구 실패를 구분한다.
 
 Lifecycle 단위 및 Process/Lifecycle 결합 회귀의 ASan·UBSan·LeakSanitizer, Lifecycle·State·병합된 Cgroup Manager의 GCC `-fanalyzer -Werror`를 통과했다. 실제 GUI·라이브 systemd/cgroup 이동·종료 실측과 Controller–TUI 인수는 이 리뷰 수정본으로 재실행하지 않았다. 아래 VM 기록은 수정 전 고정 버전의 결과다.
+
+## 재리뷰 수정 회귀
+
+2026-12-06 KST, `eeb80c1` 재리뷰의 P2 3건을 수정했다. 앞 절의 FD 4개 감소는 1차 수정 시점이며, 이번에는 직접 자식 pidfd도 종료 시 닫아 선택 Stop 후 5개 감소를 확인했다. 전체 종료 뒤 잔여 FD·자식이 없고 다른 Agent는 계속 Running이다.
+
+- [test_lifecycle_process.c](../tests/test_lifecycle_process.c): 첫 Process poll 전에 payload가 0으로 종료하거나 exec된 runner가 payload 없이 42로 끝난 경우를 재현했다. `main_pid=0`에서도 실행 소유자의 동기 종료 증거와 나머지 종료 조건을 결합해 정리·Stop All·Manager 파괴가 완료된다. 반대로 미관측 Chrome이 전용 프로필을 사용 중인 fixture는 Unknown·프로필 보존·파괴 BUSY를 유지하고 실제 종료 후에만 완료된다.
+- [test_state_manager.c](../tests/test_state_manager.c): pin한 launch 전체를 이동하고 원래 경로에 새 launch/profile을 만들었다. 미사용 조회·cleanup 모두 ESTALE로 거절하며 양쪽 파일이 보존된다. 바인딩 복구 후 정리가 성공한다.
+- [test_lifecycle_manager.c](../tests/test_lifecycle_manager.c): 9,999ms pending, 10,000ms timeout, 11,000ms 이후 지속 Unit·샘플 오류 및 추가 tracker·PID 오류에서 `info.stop`의 STOP/ETIMEDOUT과 원인 오류가 유지된다. 늦은 자연 종료도 실패 이력을 지우지 않으며 새 시도 대상만 초기화된다. 정상 Stop 완료의 ARG_OK도 확인했다.
+
+제품 클린 빌드·C 전체 17개·PTY 24개·CLI·검증 도구 3개 빌드, sanitizer 3개와 위 정적 분석을 통과했다. 실제 프로세스·pidfd·fork/exec·waitpid는 Linux 기능을 사용하며 Unit/cgroup 제어는 fixture다. 재리뷰어가 보고한 실제 WSLg 주요 시나리오 통과는 `eeb80c1` 대상의 독립 검증이며, 이번 세 수정의 라이브 실측으로 표시하지 않는다. 이번 수정본의 GUI·라이브 systemd/cgroup 및 Controller–TUI 인수는 미재실행이다. 실행 명령은 [PR 변경 기록](PR53.md#재리뷰-p2-3건-수정과-검증)에 남겼다.
 
 ## Ubuntu VM 실제 종료 검증
 

@@ -14,6 +14,8 @@ struct ArgStateProfile {
     int launch, directory;
     struct stat identity;
     char *path;
+    char *runtime;
+    char name[64];
     bool cleaned;
 };
 
@@ -29,7 +31,7 @@ void arg_state_profile_release(ArgStateProfile *p)
     if (!p) return;
     if (p->directory >= 0) close(p->directory);
     if (p->launch >= 0) close(p->launch);
-    free(p->path); free(p);
+    free(p->runtime); free(p->path); free(p);
 }
 
 ArgResult arg_state_profile_pin(ArgInstanceId id, const char *path, ArgStateProfile **out)
@@ -60,6 +62,8 @@ ArgResult arg_state_profile_pin(ArgInstanceId id, const char *path, ArgStateProf
     char name[64];
     snprintf(name, sizeof name, "launch-%016llx%016llx",
         (unsigned long long)id.words[0], (unsigned long long)id.words[1]);
+    strcpy(p->name, name); p->runtime = strdup(runtime);
+    if (!p->runtime) { close(arg); arg_state_profile_release(p); return ARG_FAILED; }
     p->launch = openat(arg, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     close(arg);
     if (p->launch < 0 || !sp_private(p->launch)) goto failed;
@@ -124,6 +128,32 @@ static bool sp_same(const struct stat *a, const struct stat *b)
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_uid == b->st_uid;
 }
 
+static bool sp_registered(const ArgStateProfile *p)
+{
+    int base = open(p->runtime, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (base < 0) return false;
+    int arg = sp_private(base) ? openat(base, "arg", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    close(base);
+    if (arg < 0) return false;
+    int launch = sp_private(arg) ? openat(arg, p->name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    close(arg);
+    if (launch < 0) return false;
+    struct stat registered, pinned, profile;
+    bool same = sp_private(launch) && fstat(launch, &registered) == 0 &&
+        fstat(p->launch, &pinned) == 0 && sp_same(&registered, &pinned) &&
+        fstatat(launch, "profile", &profile, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISDIR(profile.st_mode) && sp_same(&profile, &p->identity) && sp_private(p->directory);
+    close(launch);
+    return same;
+}
+
+ArgResult arg_state_profile_unused(ArgStateProfile *p)
+{
+    if (!p || p->cleaned) return ARG_OK;
+    if (!sp_registered(p)) { errno = ESTALE; return ARG_FAILED; }
+    return sp_unused(p->path);
+}
+
 static ArgResult sp_empty(int fd, dev_t device, unsigned depth)
 {
     if (depth > 64) { errno = ELOOP; return ARG_FAILED; }
@@ -163,13 +193,15 @@ ArgResult arg_state_profile_cleanup(ArgStateProfile *p)
 {
     if (!p || p->cleaned) return ARG_OK;
     struct stat current;
-    if (fstatat(p->launch, "profile", &current, AT_SYMLINK_NOFOLLOW) < 0 ||
+    if (!sp_registered(p) || fstatat(p->launch, "profile", &current, AT_SYMLINK_NOFOLLOW) < 0 ||
         !S_ISDIR(current.st_mode) || !sp_same(&current, &p->identity) ||
         !sp_private(p->launch) || !sp_private(p->directory)) { errno = ESTALE; return ARG_FAILED; }
     ArgResult result = sp_unused(p->path);
     if (result != ARG_OK) return result;
+    if (!sp_registered(p)) { errno = ESTALE; return ARG_FAILED; }
     result = sp_empty(p->directory, p->identity.st_dev, 0);
     if (result != ARG_OK) return result;
+    if (!sp_registered(p)) { errno = ESTALE; return ARG_FAILED; }
     if (fstatat(p->launch, "profile", &current, AT_SYMLINK_NOFOLLOW) < 0 ||
         !sp_same(&current, &p->identity) || unlinkat(p->launch, "profile", AT_REMOVEDIR) < 0)
         return ARG_FAILED;

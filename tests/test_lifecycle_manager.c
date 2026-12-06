@@ -245,14 +245,32 @@ static void test_deadline_errors(bool sample)
 {
     setup(); ArgLifecycleManager *m = review_manager();
     assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_stop_all(m) == ARG_OK);
-    fixture.sample_error = sample; fixture.replace = !sample; fixture.now += 11000;
+    fixture.sample_error = sample; fixture.replace = !sample; fixture.now += 9999;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).stop_pending);
+    ++fixture.now;
     assert(arg_lifecycle_poll(m) == ARG_OK);
     assert(!info(m, 0).stop_pending && info(m, 0).system_errno == ETIMEDOUT);
     assert(info(m, 0).error.system_errno == (sample ? EACCES : ESTALE));
+    fixture.now += 1000;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(info(m, 0).stop.requested && info(m, 0).stop.result == ARG_FAILED);
+    assert(info(m, 0).stop.stage == ARG_LIFECYCLE_STOP && info(m, 0).stop.system_errno == ETIMEDOUT);
+    assert(info(m, 0).stop.error.system_errno == (sample ? EACCES : ESTALE));
+    assert(info(m, 0).stage == ARG_LIFECYCLE_SCOPE);
+    fixture.source_error = true;
+    assert(arg_lifecycle_poll(m) == ARG_UNAVAILABLE);
+    assert(info(m, 0).stop.system_errno == ETIMEDOUT && info(m, 0).stop.result == ARG_FAILED);
+    fixture.source_error = false; fixture.sample_error = fixture.replace = false;
+    fixture.records[0].main_pid_confirmed = false;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).stop.system_errno == ETIMEDOUT);
+    fixture.records[0].main_pid_confirmed = true;
     assert(!arg_lifecycle_stop_all_status(m).pending && !arg_lifecycle_stop_all_status(m).all_programs_stopped);
-    assert(arg_lifecycle_stop_all(m) == ARG_OK); /* New request, never permanent BUSY. */
-    fixture.sample_error = fixture.replace = false;
+    finish_child(1); fixture.inactive[1] = fixture.empty[1] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 1).cleanup_complete);
+    assert(info(m, 1).stop.result == ARG_FAILED && info(m, 1).stop.system_errno == ETIMEDOUT);
     assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).pending);
+    assert(info(m, 0).stop.result == ARG_BUSY);
+    assert(info(m, 1).stop.system_errno == ETIMEDOUT); /* Completed target has no new attempt. */
     review_finish(m);
 }
 
@@ -270,6 +288,7 @@ static void test_publication_after_stop(bool all)
     if (all) { finish_child(1); fixture.inactive[1] = fixture.empty[1] = true; }
     fail_allocation = true;
     assert(arg_lifecycle_poll(m) == ARG_FAILED && info(m, 0).termination_confirmed);
+    assert(info(m, 0).stop.requested && info(m, 0).stop.result == ARG_OK);
     if (all) assert(arg_lifecycle_stop_all_status(m).all_programs_stopped && arg_lifecycle_stop_all_status(m).completed == 2);
     assert(arg_lifecycle_scopes(m, &out) == ARG_UNAVAILABLE);
     review_finish(m);
@@ -326,7 +345,7 @@ int main(void)
     assert(arg_lifecycle_poll(m) == ARG_OK);
     assert(info(m, 0).state == ARG_INSTANCE_UNKNOWN && info(m, 0).stage == ARG_LIFECYCLE_PID);
     assert(info(m, 0).system_errno == ESTALE && info(m, 0).stop_available);
-    assert(strstr(info(m, 0).error.message, "identity or membership changed"));
+    assert(strstr(info(m, 0).stop.error.message, "identity or membership changed"));
 
     assert(arg_lifecycle_stop(m, (ArgInstanceId){{999, 1}}) == ARG_UNAVAILABLE);
     assert(arg_lifecycle_stop(m, fixture.records[0].id) == ARG_OK);
@@ -349,7 +368,8 @@ int main(void)
     assert(!all.pending && !all.all_programs_stopped && all.failed == 1);
     assert(info(m, 1).state == ARG_INSTANCE_CLEANUP_FAILED);
     assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 1).state == ARG_INSTANCE_CLEANUP_FAILED);
-    assert(info(m, 1).error.result == ARG_CGROUP_DENIED && info(m, 1).error.system_errno == EACCES);
+    assert(info(m, 1).stop.error.result == ARG_CGROUP_DENIED && info(m, 1).stop.error.system_errno == EACCES);
+    assert(info(m, 1).error.result == ARG_CGROUP_OK);
     fixture.denied[1] = false;
     assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).pending);
     assert(arg_lifecycle_stop_all(m) == ARG_BUSY);

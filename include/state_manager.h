@@ -19,6 +19,9 @@ ArgResult arg_state_profile_pin(ArgInstanceId id, const char *path,
  * Removes profile contents only, leaving launch/session directory ownership
  * with #17. A partial cleanup failure can be retried after revalidation. */
 ArgResult arg_state_profile_cleanup(ArgStateProfile *profile);
+/* Read-only registered path binding and same-UID use check. NULL means the
+ * invocation has no private profile. Does not delete or establish PID exit. */
+ArgResult arg_state_profile_unused(ArgStateProfile *profile);
 void arg_state_profile_release(ArgStateProfile *profile);
 
 #endif

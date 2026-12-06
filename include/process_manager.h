@@ -27,6 +27,12 @@ typedef struct {
     bool runner_exec_confirmed;
     bool child_reaped;
     int child_wait_status;     /* waitpid status, valid only when child_reaped. */
+    /* Explicit execution-owner evidence. invocation_exited is the registered
+     * synchronous systemd-run --scope invocation's normal exit, verified by
+     * its pre-exec pidfd + waitpid + drained exec pipe. It is used only when
+     * no main/escape was ever observed; it never overrides a known main. */
+    bool invocation_exited;
+    bool payload_not_started; /* Registered gate not released / pre-exec error. */
     bool scope_confirmed;
     ArgCgroupUnit scope;       /* Current owned scope observation, if confirmed. */
     uint64_t scope_generation;

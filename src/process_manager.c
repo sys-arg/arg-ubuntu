@@ -36,6 +36,8 @@ struct Process {
     int error_fd;
     int main_fd;
     bool main_exited;
+    int child_fd;
+    bool child_exited, gate_released;
     ChildError child_error;
     size_t error_bytes;
     int64_t started;
@@ -182,10 +184,18 @@ static ArgResult pm_spawn(Process *process, char *const argv[], char **environme
         pm_error(&process->info, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_IDENTITY, errno);
     } else {
         process->info.child_start_time = identity.start_time;
-        ssize_t n;
-        do { n = send(gate[0], "L", 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-        if (n != 1)
-            pm_error(&process->info, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_IO, errno);
+        process->child_fd = (int)syscall(SYS_pidfd_open, child, 0);
+        ArgSessionPid checked;
+        if (process->child_fd < 0 || arg_session_inspect(child, &checked) != ARG_OK ||
+            checked.uid != geteuid() || checked.start_time != identity.start_time) {
+            pm_error(&process->info, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_IDENTITY, errno);
+        } else {
+            ssize_t n;
+            do { n = send(gate[0], "L", 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+            process->gate_released = n == 1;
+            if (n != 1)
+                pm_error(&process->info, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_IO, errno);
+        }
     }
     /* Closing the gate also aborts the child when identity registration fails. */
     close(gate[0]); gate[0] = -1;
@@ -242,7 +252,7 @@ ArgResult arg_process_launch(ArgProcessManager *manager, const ArgRegistry *regi
         pm_error(error, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_SESSION, ENOMEM);
         return ARG_FAILED;
     }
-    process->error_fd = process->main_fd = -1;
+    process->error_fd = process->main_fd = process->child_fd = -1;
     ArgProcessInfo *info = &process->info;
     strcpy(info->program, program);
     info->group = agent ? ARG_GROUP_AGENT : ARG_GROUP_APP;
@@ -424,6 +434,21 @@ static void pm_reap(Process *process)
             pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_FAILED, ARG_LAUNCH_CHILD, errno);
         }
     }
+    if (process->child_fd >= 0) {
+        struct pollfd ended = {.fd = process->child_fd, .events = POLLIN};
+        if (poll(&ended, 1, 0) > 0 && (ended.revents & POLLIN)) {
+            process->child_exited = true;
+            close(process->child_fd); process->child_fd = -1;
+        }
+    }
+    info->payload_not_started = info->child_reaped && !info->main_pid &&
+        (!process->gate_released || process->error_bytes == sizeof process->child_error);
+    /* --scope executes a controlled foreground invocation synchronously.
+     * Neither an arbitrary tracker terminal state nor empty scope alone is
+     * this evidence. A signal-killed launcher may orphan its payload. */
+    info->invocation_exited = !info->main_pid && !info->scope_escaped && info->child_reaped &&
+        process->child_exited && process->gate_released && info->runner_exec_confirmed &&
+        process->error_fd < 0 && !process->error_bytes && WIFEXITED(info->child_wait_status);
 }
 
 static bool pm_descendant(const Process *process, ArgSessionPid identity)
@@ -686,11 +711,11 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
     } else if (info->child_reaped && process->scope_empty &&
                (!info->main_pid || pm_main_ended(process))) {
         if (info->state != ARG_INSTANCE_FAILED) {
-            bool success = process->ever_running && WIFEXITED(info->child_wait_status) &&
+            bool success = (process->ever_running || info->invocation_exited) && WIFEXITED(info->child_wait_status) &&
                            WEXITSTATUS(info->child_wait_status) == 0;
             pm_error(info, success ? ARG_INSTANCE_EXITED : ARG_INSTANCE_FAILED,
                       success ? ARG_OK : ARG_FAILED,
-                      process->have_scope ? ARG_LAUNCH_CHILD : ARG_LAUNCH_SCOPE, 0);
+                      process->have_scope || info->invocation_exited ? ARG_LAUNCH_CHILD : ARG_LAUNCH_SCOPE, 0);
         }
     } else if (info->state != ARG_INSTANCE_FAILED) {
         int64_t now = pm_clock();
@@ -749,6 +774,7 @@ ArgResult arg_process_destroy(ArgProcessManager *manager)
         Process *p = manager->first; manager->first = p->next;
         if (p->error_fd >= 0) close(p->error_fd);
         if (p->main_fd >= 0) close(p->main_fd);
+        if (p->child_fd >= 0) close(p->child_fd);
         arg_session_release(p->session);
         free(p);
     }

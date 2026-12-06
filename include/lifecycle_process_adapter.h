@@ -39,9 +39,8 @@ static inline ArgResult arg_lifecycle_process_read(const void *context, size_t i
     out->main_exited = info.main_pid > 0 && info.main_start_time && info.child_reaped &&
         info.stage == ARG_LAUNCH_CHILD &&
         (info.state == ARG_INSTANCE_EXITED || info.state == ARG_INSTANCE_FAILED);
-    out->payload_not_started = !info.main_pid && info.child_reaped && !info.runner_exec_confirmed &&
-        info.state == ARG_INSTANCE_FAILED && info.system_errno &&
-        (info.stage == ARG_LAUNCH_SETSID || info.stage == ARG_LAUNCH_EXEC || info.stage == ARG_LAUNCH_IO);
+    out->payload_not_started = info.payload_not_started;
+    out->invocation_exited = info.invocation_exited;
     if (!out->scope.slice[0]) strcpy(out->scope.slice,
         info.group == ARG_GROUP_AGENT ? "arg-agent.slice" : "arg-app.slice");
     return ARG_OK;
