@@ -35,6 +35,7 @@ struct Process {
     bool ever_running;
     int error_fd;
     int main_fd;
+    bool main_exited;
     ChildError child_error;
     size_t error_bytes;
     int64_t started;
@@ -486,16 +487,21 @@ static bool pm_native(Process *process, pid_t pid, ArgSessionPid *identity)
 
 /* Keep our own lifetime proof: #20 moves a PID and #21 observes termination,
  * but neither transfer releases this Manager's tracking/session ownership. */
-static bool pm_main_ended(const Process *process)
+static bool pm_main_ended(Process *process)
 {
+    if (process->main_exited) return true;
     if (process->main_fd < 0) return false;
     struct pollfd fd = {.fd = process->main_fd, .events = POLLIN};
-    return poll(&fd, 1, 0) > 0 && (fd.revents & POLLIN);
+    if (poll(&fd, 1, 0) <= 0 || !(fd.revents & POLLIN)) return false;
+    process->main_exited = true;
+    close(process->main_fd); process->main_fd = -1;
+    return true;
 }
 
-static bool pm_pin_main(Process *process, const ArgSessionPid *candidate)
+static bool pm_pin_main(Process *process, ArgSessionPid *candidate)
 {
     ArgProcessInfo *info = &process->info;
+    if (process->main_exited) { errno = ESRCH; return false; }
     if (info->main_pid && (info->main_pid != candidate->pid ||
         info->main_start_time != candidate->start_time)) { errno = ESTALE; return false; }
     /* Retain the verified key even if pidfd_open or its recheck fails. Missing
@@ -506,12 +512,22 @@ static bool pm_pin_main(Process *process, const ArgSessionPid *candidate)
     int fd = (int)syscall(SYS_pidfd_open, candidate->pid, 0);
     if (fd < 0) return false;
     ArgSessionPid again;
-    if (!pm_native(process, candidate->pid, &again) ||
-        again.start_time != candidate->start_time || strcmp(again.cgroup, candidate->cgroup)) {
+    if (!pm_native(process, candidate->pid, &again) || again.start_time != candidate->start_time) {
         close(fd); errno = ESTALE; return false;
     }
+    /* The same main can move scopes during pidfd_open. Keep its lifetime FD
+     * and return the latest membership for the caller's separate state check. */
+    *candidate = again;
     process->main_fd = fd;
     return !pm_main_ended(process);
+}
+
+static void pm_escape(Process *process, const ArgSessionPid *main)
+{
+    process->info.scope_escaped = true;
+    process->info.escaped_pid = main->pid;
+    process->info.escaped_start_time = main->start_time;
+    strcpy(process->info.escaped_cgroup, main->cgroup);
 }
 
 /* Chrome's launcher may remain our direct child while its native main process
@@ -560,11 +576,16 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
      * scopes. Only verified re-entry or this exact main's pidfd exit resolves
      * it. Historical PID/start time/path remain in the copied record. */
     if (pm_main_ended(process)) info->scope_escaped = false;
-    if (info->scope_escaped && process->main_fd < 0) {
+    else if (info->main_pid) {
+        /* Re-observe an already verified main independently of its launcher
+         * and Unit. Re-entry does not end tracking of subsequent escapes. */
         ArgSessionPid retained;
-        if (pm_native(process, info->escaped_pid, &retained) &&
-            retained.start_time == info->escaped_start_time)
-            (void)pm_pin_main(process, &retained);
+        if (pm_native(process, info->main_pid, &retained)) {
+            if (process->main_fd < 0) (void)pm_pin_main(process, &retained);
+            if (info->group == ARG_GROUP_APP &&
+                strcmp(retained.cgroup, process->identity.control_group))
+                pm_escape(process, &retained);
+        }
     }
     ArgCgroupUnit unit;
     ArgCgroupResult observed = arg_cgroup_observe(manager->cgroup, info->scope.name,
@@ -627,12 +648,11 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
                 pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, EAGAIN);
                 return;
             }
-            info->scope_escaped = true;
-            info->escaped_pid = escaped.pid;
-            info->escaped_start_time = escaped.start_time;
-            strcpy(info->escaped_cgroup, escaped.cgroup);
-            if (!pm_pin_main(process, &escaped)) {
-                pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, errno);
+            bool pinned = pm_pin_main(process, &escaped);
+            int saved = errno;
+            if (strcmp(escaped.cgroup, unit.control_group)) pm_escape(process, &escaped);
+            if (!pinned) {
+                pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, saved);
                 return;
             }
         }
@@ -640,6 +660,11 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
             info->state != ARG_INSTANCE_FAILED) {
             if (!pm_pin_main(process, &selected)) {
                 pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, errno);
+                return;
+            }
+            if (strcmp(selected.cgroup, unit.control_group)) {
+                if (info->group == ARG_GROUP_APP) pm_escape(process, &selected);
+                pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_SCOPE, EXDEV);
                 return;
             }
             info->scope_escaped = false;

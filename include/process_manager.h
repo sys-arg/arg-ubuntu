@@ -43,7 +43,11 @@ typedef struct {
      * The consumer revalidates PID/start time and both Units before any move;
      * do not poll/reap between that validation and the attachment operation.
      * No ownership transfer to #20/#21: this Manager retains the record and
-     * session until its own main pidfd termination proof and destroy checks. */
+     * session until its own main pidfd termination proof and destroy checks.
+     * An already verified main is observed even after launcher reaping or
+     * Unit removal, so subsequent escapes update these fields independently.
+     * A failed lookup retains evidence and never authorizes #20 to skip its
+     * own current PID/Unit/ownership checks. */
     bool scope_escaped;
     pid_t escaped_pid;
     uint64_t escaped_start_time;
@@ -90,7 +94,9 @@ ArgResult arg_process_find(const ArgProcessManager *manager, ArgInstanceId id,
 /* #21 may use scope with the shared manager's ownership-checked stop API, then
  * poll until exit/child reaping. No process is killed on destroy. BUSY leaves
  * manager live while any child, possibly populated scope, unresolved escape or
- * observed main process without pidfd termination proof remains. Caller must
+ * observed main process without pidfd termination proof remains. Termination
+ * proof is latched and the ended main's pidfd is closed during poll, without
+ * removing its copied record or waiting for other instances. Caller must
  * not install a competing waitpid(-1) handler. Session cleanup removes only empty
  * directories; populated profiles remain for lifecycle cleanup.
  */
