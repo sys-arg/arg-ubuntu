@@ -10,11 +10,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#define arg_session_inspect inspect_process
 #include "../src/session_manager.c"
+#undef arg_session_inspect
+ArgResult arg_session_inspect(pid_t pid, ArgSessionPid *out);
 #include "../src/process_manager.c"
 
 static char scratch[4096], payload[4096], finish[4096], self[4096];
@@ -23,14 +27,28 @@ static ArgRegistryStatus registry_status = { .state = ARG_REGISTRY_CURRENT, .gen
 static ArgResult policy_result = ARG_OK;
 static unsigned prepare_calls;
 static bool ready = true, fail_fork, fail_exec, fail_setsid, foreign_scope, fail_sample;
-static bool wrong_membership, force_missing;
+static bool wrong_membership, force_missing, empty_scope, fail_observe;
 static bool invalidate_registry, change_permission;
 static pid_t foreign_pid;
+static pid_t unreadable_pid;
+static pid_t reentered_pid;
 static ArgRegistryProgram registry_program;
+
+ArgResult arg_session_inspect(pid_t pid, ArgSessionPid *out)
+{
+    ArgResult result = inspect_process(pid, out);
+    /* Model only the kernel membership change after #20. All PID/start time,
+     * UID, native executable and ancestry observations remain actual procfs. */
+    if (result == ARG_OK && pid == reentered_pid) strcpy(out->cgroup, "/another-scope");
+    return result;
+}
 
 int __real_stat(const char *, struct stat *);
 int __wrap_stat(const char *name, struct stat *out)
 {
+    char blocked[64];
+    snprintf(blocked, sizeof blocked, "/proc/%ld/exe", (long)unreadable_pid);
+    if (unreadable_pid && !strcmp(name, blocked)) { errno = EACCES; return -1; }
     if (!strcmp(name, "/usr/bin/systemd-run") || !strcmp(name, "/usr/bin/xterm"))
         name = self;
     return __real_stat(name, out);
@@ -146,6 +164,10 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *manager, const char *name,
     (void)manager;
     *error = (ArgCgroupError){0};
     Process *p = lookup(name);
+    if (p && fail_observe) {
+        *error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = ETIMEDOUT};
+        return ARG_CGROUP_RETRY;
+    }
     if (!p || force_missing) return ARG_CGROUP_MISSING;
     size_t count;
     pid_t *pids = members(p, &count); free(pids);
@@ -170,6 +192,7 @@ ArgCgroupResult arg_cgroup_sample(ArgCgroupManager *manager, const ArgCgroupUnit
     Process *p = lookup(unit->name);
     assert(p);
     *out = (ArgCgroupSample){0};
+    if (empty_scope) return ARG_CGROUP_OK;
     out->pids = members(p, &out->count);
     out->populated = out->count != 0;
     return ARG_CGROUP_OK;
@@ -272,7 +295,7 @@ static void finish_manager(void)
     for (unsigned i = 0; i < 300; ++i) {
         arg_process_poll(fixture);
         for (Process *p = fixture->first; p; p = p->next)
-            if (p->ever_running && p->info.child_reaped && p->scope_empty)
+            if (p->ever_running && p->info.child_reaped && p->scope_empty && pm_main_ended(p))
                 assert(p->info.state == ARG_INSTANCE_EXITED);
         if (arg_process_destroy(fixture) == ARG_OK) { done = true; fixture = NULL; break; }
         delay();
@@ -427,12 +450,26 @@ static void test_failures(void)
     assert(launch("codex", 7, &id, &error) == ARG_OK);
     info = wait_state(id, ARG_INSTANCE_FAILED);
     assert(info.stage == ARG_LAUNCH_EXEC && info.system_errno == ENOENT && !info.runner_exec_confirmed);
+    fail_observe = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(arg_process_poll(fixture) == ARG_OK);
+        assert(arg_process_find(fixture, id, &info) == ARG_OK);
+        assert(info.state == ARG_INSTANCE_FAILED && info.stage == ARG_LAUNCH_EXEC && info.system_errno == ENOENT);
+        assert(info.cgroup_error.result == ARG_CGROUP_RETRY && info.cgroup_error.system_errno == ETIMEDOUT);
+    }
+    fail_observe = false;
     fail_exec = false; finish_manager();
 
     create_manager(); fail_setsid = true;
     assert(launch("codex", 7, &id, &error) == ARG_OK);
     info = wait_state(id, ARG_INSTANCE_FAILED);
     assert(info.stage == ARG_LAUNCH_SETSID && info.system_errno == EPERM);
+    fail_observe = true;
+    assert(arg_process_poll(fixture) == ARG_OK);
+    assert(arg_process_find(fixture, id, &info) == ARG_OK);
+    assert(info.state == ARG_INSTANCE_FAILED && info.stage == ARG_LAUNCH_SETSID && info.system_errno == EPERM);
+    assert(info.cgroup_error.result == ARG_CGROUP_RETRY && info.cgroup_error.system_errno == ETIMEDOUT);
+    fail_observe = false;
     fail_setsid = false; finish_manager();
 
     create_manager(); assert(setenv("ARG_LAUNCH_TEST_RUNNER_FAIL", "1", 1) == 0);
@@ -477,6 +514,86 @@ static void test_scope_escape_handoff(bool direct)
     finish_manager();
     force_missing = wrong_membership = false;
     unsetenv("ARG_LAUNCH_TEST_DIRECT");
+}
+
+static void test_escape_reentry(void)
+{
+    create_manager(); wrong_membership = true;
+    ArgInstanceId id; ArgProcessInfo error;
+    assert(launch("chrome", 7, &id, &error) == ARG_OK);
+    ArgProcessInfo info = wait_state(id, ARG_INSTANCE_UNKNOWN);
+    assert(info.scope_escaped);
+    pid_t main = info.escaped_pid;
+    uint64_t start = info.escaped_start_time, generation = info.scope_generation;
+    reentered_pid = main;
+    info = wait_state(id, ARG_INSTANCE_RUNNING);
+    assert(!info.scope_escaped && info.main_pid_confirmed);
+    assert(info.main_pid == main && info.main_start_time == start && info.scope_generation == generation);
+    assert(info.escaped_pid == main && info.escaped_start_time == start);
+    reentered_pid = 0;
+    info = wait_state(id, ARG_INSTANCE_UNKNOWN);
+    assert(info.scope_escaped && info.escaped_pid == main && info.escaped_start_time == start);
+    force_missing = true; finish_manager();
+    force_missing = wrong_membership = false;
+}
+
+static void test_escape_after_reap(bool missing)
+{
+    /* Adopt only this test's orphan so it can be explicitly reaped after its
+     * launcher exits. The Process Manager still owns only its direct child. */
+    int previous;
+    assert(prctl(PR_GET_CHILD_SUBREAPER, &previous) == 0);
+    assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    create_manager(); wrong_membership = true;
+    ArgInstanceId id; ArgProcessInfo error, info;
+    assert(launch("chrome", 7, &id, &error) == ARG_OK);
+    info = wait_state(id, ARG_INSTANCE_UNKNOWN);
+    assert(info.scope_escaped && info.escaped_pid != info.child_pid);
+    pid_t main = info.escaped_pid;
+    uint64_t start = info.escaped_start_time;
+    char cgroup[ARG_CGROUP_PATH_MAX]; strcpy(cgroup, info.escaped_cgroup);
+    assert(kill(info.child_pid, SIGTERM) == 0); /* Known unreaped test launcher. */
+    for (unsigned i = 0; i < 300; ++i) {
+        assert(arg_process_poll(fixture) == ARG_OK);
+        assert(arg_process_find(fixture, id, &info) == ARG_OK);
+        if (info.child_reaped) break;
+        delay();
+    }
+    assert(info.child_reaped);
+    empty_scope = !missing; force_missing = missing;
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(arg_process_poll(fixture) == ARG_OK);
+        assert(arg_process_find(fixture, id, &info) == ARG_OK);
+        assert(info.state == ARG_INSTANCE_UNKNOWN && info.scope_escaped);
+        assert(!info.main_pid_confirmed && info.main_pid == main && info.main_start_time == start);
+        assert(info.escaped_pid == main && info.escaped_start_time == start);
+        assert(!strcmp(info.escaped_cgroup, cgroup));
+        assert(arg_process_destroy(fixture) == ARG_BUSY);
+    }
+    ArgSessionPid alive;
+    assert(arg_session_inspect(main, &alive) == ARG_OK && alive.start_time == start);
+    unreadable_pid = main;
+    assert(arg_process_poll(fixture) == ARG_OK);
+    assert(arg_process_find(fixture, id, &info) == ARG_OK && info.scope_escaped);
+    assert(info.escaped_pid == main && info.escaped_start_time == start && arg_process_destroy(fixture) == ARG_BUSY);
+    fail_observe = true;
+    assert(arg_process_poll(fixture) == ARG_OK);
+    assert(arg_process_find(fixture, id, &info) == ARG_OK && info.scope_escaped);
+    assert(info.escaped_pid == main && info.escaped_start_time == start);
+    assert(!strcmp(info.escaped_cgroup, cgroup) && arg_process_destroy(fixture) == ARG_BUSY);
+    unreadable_pid = 0; fail_observe = false;
+    int fd = open(finish, O_WRONLY | O_CREAT | O_CLOEXEC, 0600); assert(fd >= 0); close(fd);
+    int status; assert(waitpid(main, &status, 0) == main && WIFEXITED(status));
+    /* The exact pidfd exit now permits resolution, never the earlier scope
+     * disappearance or the parent's successful waitpid alone. */
+    assert(arg_process_poll(fixture) == ARG_OK);
+    assert(arg_process_find(fixture, id, &info) == ARG_OK && !info.scope_escaped);
+    assert(info.escaped_pid == main && info.escaped_start_time == start);
+    assert(info.state == ARG_INSTANCE_FAILED || info.state == ARG_INSTANCE_EXITED);
+    assert(arg_process_destroy(fixture) == ARG_OK); fixture = NULL;
+    assert(unlink(finish) == 0);
+    empty_scope = force_missing = wrong_membership = false;
+    assert(prctl(PR_SET_CHILD_SUBREAPER, previous) == 0);
 }
 
 static void test_chrome_title(void)
@@ -536,6 +653,8 @@ int main(int argc, char **argv)
     unsigned before = descriptors();
     test_sessions(); test_admission(); test_running(); test_failures(); test_identity();
     test_foreign_process(); test_scope_escape_handoff(true); test_scope_escape_handoff(false);
+    test_escape_after_reap(false); test_escape_after_reap(true);
+    test_escape_reentry();
     test_chrome_title();
     assert(descriptors() == before);
     errno = 0; assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);

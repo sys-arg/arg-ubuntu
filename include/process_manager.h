@@ -34,17 +34,23 @@ typedef struct {
     bool main_pid_confirmed;
     pid_t main_pid;
     uint64_t main_start_time;
-    /* #20 handoff evidence, never a Running/management success. Currently
+    /* #20 re-entry evidence, never a Running/management success. Retained
+     * across failed reads, reaping and empty/missing scopes until verified
+     * re-entry or exact main-process exit. Historical escaped_* keys remain
+     * available after resolution (scope_escaped=false). Currently
      * identifies a Chrome main process with a verified launch ancestry rooted
      * at our unreaped direct child (including a retained launcher wrapper).
      * The consumer revalidates PID/start time and both Units before any move;
-     * do not poll/reap between that validation and the attachment operation. */
+     * do not poll/reap between that validation and the attachment operation.
+     * No ownership transfer to #20/#21: this Manager retains the record and
+     * session until its own main pidfd termination proof and destroy checks. */
     bool scope_escaped;
     pid_t escaped_pid;
     uint64_t escaped_start_time;
     char escaped_cgroup[ARG_CGROUP_PATH_MAX];
     char profile[ARG_SESSION_PATH_MAX]; /* Unique Chrome profile, empty for Agent. */
-    ArgCgroupError cgroup_error;
+    ArgCgroupError cgroup_error; /* Latest scope query; a confirmed child-side
+                                 * setsid/exec failure remains in stage/errno. */
 } ArgProcessInfo;
 
 /* All calls are serialized on the SAME backend worker as the borrowed cgroup
@@ -83,7 +89,8 @@ ArgResult arg_process_find(const ArgProcessManager *manager, ArgInstanceId id,
 
 /* #21 may use scope with the shared manager's ownership-checked stop API, then
  * poll until exit/child reaping. No process is killed on destroy. BUSY leaves
- * manager live while any child or possibly populated scope remains. Caller must
+ * manager live while any child, possibly populated scope, unresolved escape or
+ * observed main process without pidfd termination proof remains. Caller must
  * not install a competing waitpid(-1) handler. Session cleanup removes only empty
  * directories; populated profiles remain for lifecycle cleanup.
  */

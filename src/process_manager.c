@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ struct Process {
     bool scope_empty;
     bool ever_running;
     int error_fd;
+    int main_fd;
     ChildError child_error;
     size_t error_bytes;
     int64_t started;
@@ -239,7 +241,7 @@ ArgResult arg_process_launch(ArgProcessManager *manager, const ArgRegistry *regi
         pm_error(error, ARG_INSTANCE_FAILED, ARG_FAILED, ARG_LAUNCH_SESSION, ENOMEM);
         return ARG_FAILED;
     }
-    process->error_fd = -1;
+    process->error_fd = process->main_fd = -1;
     ArgProcessInfo *info = &process->info;
     strcpy(info->program, program);
     info->group = agent ? ARG_GROUP_AGENT : ARG_GROUP_APP;
@@ -482,6 +484,36 @@ static bool pm_native(Process *process, pid_t pid, ArgSessionPid *identity)
     return info->group == ARG_GROUP_AGENT || pm_chrome_main(pid, info->profile);
 }
 
+/* Keep our own lifetime proof: #20 moves a PID and #21 observes termination,
+ * but neither transfer releases this Manager's tracking/session ownership. */
+static bool pm_main_ended(const Process *process)
+{
+    if (process->main_fd < 0) return false;
+    struct pollfd fd = {.fd = process->main_fd, .events = POLLIN};
+    return poll(&fd, 1, 0) > 0 && (fd.revents & POLLIN);
+}
+
+static bool pm_pin_main(Process *process, const ArgSessionPid *candidate)
+{
+    ArgProcessInfo *info = &process->info;
+    if (info->main_pid && (info->main_pid != candidate->pid ||
+        info->main_start_time != candidate->start_time)) { errno = ESTALE; return false; }
+    /* Retain the verified key even if pidfd_open or its recheck fails. Missing
+     * lifetime proof must block destroy, not erase a process we have seen. */
+    info->main_pid = candidate->pid;
+    info->main_start_time = candidate->start_time;
+    if (process->main_fd >= 0) return !pm_main_ended(process);
+    int fd = (int)syscall(SYS_pidfd_open, candidate->pid, 0);
+    if (fd < 0) return false;
+    ArgSessionPid again;
+    if (!pm_native(process, candidate->pid, &again) ||
+        again.start_time != candidate->start_time || strcmp(again.cgroup, candidate->cgroup)) {
+        close(fd); errno = ESTALE; return false;
+    }
+    process->main_fd = fd;
+    return !pm_main_ended(process);
+}
+
 /* Chrome's launcher may remain our direct child while its native main process
  * moves to a desktop scope. Follow only ancestors of sampled, owned-scope PIDs;
  * validate launch ancestry again before publishing any outside-scope evidence.
@@ -524,10 +556,16 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
     info->main_pid_confirmed = false;
     info->scope_confirmed = false;
     info->owned_and_populated = false;
-    info->scope_escaped = false;
-    info->escaped_pid = 0;
-    info->escaped_start_time = 0;
-    info->escaped_cgroup[0] = '\0';
+    /* Escape evidence survives failed reads, child reaping and empty/missing
+     * scopes. Only verified re-entry or this exact main's pidfd exit resolves
+     * it. Historical PID/start time/path remain in the copied record. */
+    if (pm_main_ended(process)) info->scope_escaped = false;
+    if (info->scope_escaped && process->main_fd < 0) {
+        ArgSessionPid retained;
+        if (pm_native(process, info->escaped_pid, &retained) &&
+            retained.start_time == info->escaped_start_time)
+            (void)pm_pin_main(process, &retained);
+    }
     ArgCgroupUnit unit;
     ArgCgroupResult observed = arg_cgroup_observe(manager->cgroup, info->scope.name,
                                                   &unit, &info->cgroup_error);
@@ -555,6 +593,9 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
         ArgSessionPid escaped = {0};
         ArgSessionPid root;
         bool escape_conflict = false;
+        if (info->scope_escaped && pm_native(process, info->escaped_pid, &root) &&
+            root.start_time == info->escaped_start_time && strcmp(root.cgroup, unit.control_group))
+            escaped = root;
         if (info->group == ARG_GROUP_APP && info->runner_exec_confirmed && !info->child_reaped &&
             pm_native(process, info->child_pid, &root) &&
             strcmp(root.cgroup, unit.control_group)) escaped = root;
@@ -590,11 +631,18 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
             info->escaped_pid = escaped.pid;
             info->escaped_start_time = escaped.start_time;
             strcpy(info->escaped_cgroup, escaped.cgroup);
+            if (!pm_pin_main(process, &escaped)) {
+                pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, errno);
+                return;
+            }
         }
-        if (!info->scope_escaped && matches == 1 && sample.populated && info->runner_exec_confirmed &&
+        if (!escaped.pid && matches == 1 && sample.populated && info->runner_exec_confirmed &&
             info->state != ARG_INSTANCE_FAILED) {
-            info->main_pid = selected.pid;
-            info->main_start_time = selected.start_time;
+            if (!pm_pin_main(process, &selected)) {
+                pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_IDENTITY, errno);
+                return;
+            }
+            info->scope_escaped = false;
             info->main_pid_confirmed = true;
             info->state = ARG_INSTANCE_RUNNING; info->result = ARG_OK;
             info->stage = ARG_LAUNCH_NONE; info->system_errno = 0;
@@ -610,7 +658,8 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
     }
     if (info->scope_escaped) {
         pm_error(info, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LAUNCH_SCOPE, EXDEV);
-    } else if (info->child_reaped && process->scope_empty) {
+    } else if (info->child_reaped && process->scope_empty &&
+               (!info->main_pid || pm_main_ended(process))) {
         if (info->state != ARG_INSTANCE_FAILED) {
             bool success = process->ever_running && WIFEXITED(info->child_wait_status) &&
                            WEXITSTATUS(info->child_wait_status) == 0;
@@ -630,7 +679,14 @@ static void pm_observe(ArgProcessManager *manager, Process *process)
 ArgResult arg_process_poll(ArgProcessManager *manager)
 {
     if (!manager) return ARG_INVALID;
-    for (Process *p = manager->first; p; p = p->next) pm_observe(manager, p);
+    for (Process *p = manager->first; p; p = p->next) {
+        pm_observe(manager, p);
+        /* A confirmed child-side launch failure is the primary diagnostic.
+         * cgroup_error still carries the latest independent scope query. */
+        if (p->error_bytes == sizeof p->child_error)
+            pm_error(&p->info, ARG_INSTANCE_FAILED, ARG_FAILED,
+                p->child_error.stage, p->child_error.error);
+    }
     return ARG_OK;
 }
 
@@ -662,10 +718,12 @@ ArgResult arg_process_destroy(ArgProcessManager *manager)
 {
     if (!manager) return ARG_INVALID;
     for (Process *p = manager->first; p; p = p->next)
-        if (!p->info.child_reaped || !p->scope_empty) return ARG_BUSY;
+        if (!p->info.child_reaped || !p->scope_empty || p->info.scope_escaped ||
+            (p->info.main_pid && !pm_main_ended(p))) return ARG_BUSY;
     while (manager->first) {
         Process *p = manager->first; manager->first = p->next;
         if (p->error_fd >= 0) close(p->error_fd);
+        if (p->main_fd >= 0) close(p->main_fd);
         arg_session_release(p->session);
         free(p);
     }

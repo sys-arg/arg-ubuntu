@@ -69,7 +69,8 @@ tests/.build/application_registry.o: src/application_registry.c tests/Makefile |
 # Explicit real-user integration helper; never run automatically in test-c.
 tests/.build/verify_program_launch: tests/.build/process_manager.o tests/.build/session_manager.o tests/.build/application_registry.o tests/.build/state_io.o tests/.build/cgroup_manager.o tests/.build/resource_controller.o tests/.build/policy_manager.o tests/.build/logger.o
 tests/.build/verify_program_launch: LDLIBS += $(shell pkg-config --libs libsystemd json-c) -pthread
-LAUNCH_OBJECTS := process_manager session_manager cgroup_manager resource_controller policy_manager logger
+# Reuse Controller's common recipes when present in the dev merge candidate.
+LAUNCH_OBJECTS := $(filter-out $(CONTROLLER_TEST_MODULES),process_manager session_manager cgroup_manager resource_controller policy_manager logger)
 $(addprefix tests/.build/,$(addsuffix .o,$(LAUNCH_OBJECTS))): tests/.build/%.o: src/%.c tests/Makefile | tests/.build
 	$(CC) $(CPPFLAGS) -Iinclude $(shell pkg-config --cflags libsystemd json-c) $(CFLAGS) -MMD -MP -c $< -o $@
 -include $(addprefix tests/.build/,$(addsuffix .d,$(LAUNCH_OBJECTS)))
