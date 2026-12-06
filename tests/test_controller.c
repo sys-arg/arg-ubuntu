@@ -73,7 +73,7 @@ static ArgResult launch_result;
 static unsigned launches, busy_destroys;
 static atomic_uint repairs;
 static atomic_bool repair_app, dispatch_error, premature_exit;
-static atomic_uint rejected_stop;
+static atomic_uint rejected_stop, lifecycle_scope_error;
 static bool verify_exit_cleanup;
 static uint64_t launch_generation;
 static ArgProcessManager process_manager;
@@ -770,6 +770,12 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *life)
             info->state = ARG_INSTANCE_EXITED;
             info->termination_confirmed = false;
         }
+        if (atomic_load(&lifecycle_scope_error) == data.id.words[1]) {
+            info->state = ARG_INSTANCE_UNKNOWN;
+            info->result = ARG_UNAVAILABLE;
+            info->stage = ARG_LIFECYCLE_SCOPE;
+            info->system_errno = EIO;
+        }
         if (!stopping && atomic_load(&rejected_stop) == data.id.words[1]) {
             info->result = ARG_FAILED;
             info->stage = ARG_LIFECYCLE_STOP;
@@ -1084,8 +1090,7 @@ static ArgController *start_run_fixture(ArgActivityLog *log)
     return controller;
 }
 
-typedef enum { CHANGED_GENERATION, FAILED_RESCAN, STALE_RESCAN,
-               PERSISTENT_RESCAN_FAILURE, LAUNCH_REJECTED } RunRejection;
+typedef enum { CHANGED_GENERATION, FAILED_RESCAN, STALE_RESCAN, LAUNCH_REJECTED } RunRejection;
 
 static void test_run_rejection(ArgActivityLog *log, RunRejection reason, const char *detail,
                                ArgResult expected)
@@ -1096,7 +1101,7 @@ static void test_run_rejection(ArgActivityLog *log, RunRejection reason, const c
     const ArgTuiSnapshot *view = await_registry(&tui);
     assert(view->programs[0].runtime == ARG_CHECK_PASSED);
     change_generation = reason == CHANGED_GENERATION;
-    collect_fails = reason == FAILED_RESCAN || reason == PERSISTENT_RESCAN_FAILURE;
+    collect_fails = reason == FAILED_RESCAN;
     stale_generation = reason == STALE_RESCAN;
     launch_result = reason == LAUNCH_REJECTED ? ARG_FAILED : ARG_OK;
     ArgRequestId id;
@@ -1117,7 +1122,7 @@ static void test_run_rejection(ArgActivityLog *log, RunRejection reason, const c
             advance(&tui);
         assert(collects == scans);
 
-        collect_fails = reason == PERSISTENT_RESCAN_FAILURE;
+        collect_fails = false;
         stale_generation = false;
         if (reason == FAILED_RESCAN)
             scan_gate = DURING_COLLECT;
@@ -1135,24 +1140,15 @@ static void test_run_rejection(ArgActivityLog *log, RunRejection reason, const c
         scan_gate = NO_GATE;
         assert(collects == scans + 1 && launches == 0);
         assert(view->run_request.id == id && view->run_request.state == ARG_REQUEST_FAILED);
-        if (reason == PERSISTENT_RESCAN_FAILURE) {
-            assert(view->programs[0].runtime == ARG_CHECK_UNKNOWN);
-            clock_offset += 10;
-            for (int i = 0; i < 8; ++i)
-                advance(&tui);
-            assert(collects == scans + 1);
-            reject(&tui, run_request("codex"), ARG_UNAVAILABLE);
-        } else {
-            assert(view->programs[0].runtime == ARG_CHECK_PASSED);
-            ArgControllerRequest retry = run_request("codex");
-            launch_result = ARG_FAILED;
-            assert(tui.submit(tui.context, &retry, &id) == ARG_OK && id == 2);
-            do {
-                view = advance(&tui);
-                pause_poll();
-            } while (view->run_request.state == ARG_REQUEST_PENDING);
-            assert(launches == 1 && launch_generation == scans + 2);
-        }
+        assert(view->programs[0].runtime == ARG_CHECK_PASSED);
+        ArgControllerRequest retry = run_request("codex");
+        launch_result = ARG_FAILED;
+        assert(tui.submit(tui.context, &retry, &id) == ARG_OK && id == 2);
+        do {
+            view = advance(&tui);
+            pause_poll();
+        } while (view->run_request.state == ARG_REQUEST_PENDING);
+        assert(launches == 1 && launch_generation == scans + 2);
     } else {
         assert(launches == 1 && launch_generation == expected_generation);
         assert(strstr(view->run_request.error.detail, "fixture launch diagnostic"));
@@ -1230,6 +1226,16 @@ static const ArgTuiSnapshot *await_run(const ArgTuiController *tui)
         view = advance(tui);
         pause_poll();
     } while (view->run_request.state == ARG_REQUEST_PENDING);
+    return view;
+}
+
+static const ArgTuiSnapshot *await_stop_or_exit(const ArgTuiController *tui, bool exit)
+{
+    const ArgTuiSnapshot *view;
+    do {
+        view = advance(tui);
+        pause_poll();
+    } while ((exit ? view->exit.request.state : view->stop_request.state) == ARG_REQUEST_PENDING);
     return view;
 }
 
@@ -1334,16 +1340,16 @@ static void test_run_observations(ArgActivityLog *log)
     do {
         view = advance(&tui);
         pause_poll();
-    } while (view->instance_count);
-    assert(!view->instances && view->run_request.state == ARG_REQUEST_PENDING);
-    assert(strstr(view->run_request.error.detail, "snapshot"));
+    } while (!view->run_request.error.detail || !strstr(view->run_request.error.detail, "snapshot"));
+    assert(view->instance_count == 1 && view->instances[0].id.words[1] == FIRST_INSTANCE);
+    assert(view->instances[0].state == ARG_INSTANCE_UNKNOWN && view->run_request.state == ARG_REQUEST_PENDING);
     assert(view->agent_metrics.memory_mib.state == ARG_METRIC_UNAVAILABLE);
 
     failed_instance = FIRST_INSTANCE;
     do {
         view = advance(&tui);
         pause_poll();
-    } while (!view->instance_count);
+    } while (!view->run_request.error.detail || !strstr(view->run_request.error.detail, "Cannot read"));
     assert(view->instances[0].state == ARG_INSTANCE_UNKNOWN && !view->instances[0].main_pid_confirmed);
     assert(view->run_request.state == ARG_REQUEST_PENDING);
     assert(strstr(view->run_request.error.detail, "Cannot read"));
@@ -1404,18 +1410,58 @@ static void test_run_observations(ArgActivityLog *log)
     assert(view->app_metrics.running == 1 && view->app_metrics.monitored == 1);
     assert(view->agent_metrics.running == 1 && view->agent_metrics.monitored == 1);
 
+    ArgInstanceId app_id = view->instances[0].id, agent_id = view->instances[1].id;
+    unsigned snapshot_errors = log_matches(log, "Cannot allocate a Process Manager snapshot");
     monitor_tick = 0;
     fail_snapshot = true;
     do {
         view = advance(&tui);
         pause_poll();
-    } while (view->instance_count);
+    } while (view->app_metrics.memory_mib.state == ARG_METRIC_VALID);
+    assert(view->instance_count == 2);
+    assert(!memcmp(&view->instances[0].id, &app_id, sizeof app_id));
+    assert(!memcmp(&view->instances[1].id, &agent_id, sizeof agent_id));
+    for (size_t i = 0; i < view->instance_count; ++i) {
+        const ArgInstanceView *instance = &view->instances[i];
+        assert(instance->state == ARG_INSTANCE_UNKNOWN && !instance->main_pid_confirmed);
+        assert(instance->main_pid == 0 && !instance->termination_confirmed && instance->stop_available);
+        assert(instance->error.result == ARG_FAILED && strstr(instance->error.detail, "snapshot"));
+    }
     assert(view->app_metrics.memory_mib.state == ARG_METRIC_UNAVAILABLE && view->app_metrics.running == 0);
     assert(view->agent_metrics.memory_mib.state == ARG_METRIC_UNAVAILABLE && view->agent_metrics.running == 0);
+    assert(!view->app_metrics.monitored && !view->agent_metrics.monitored);
+    assert(view->app_metrics.cpu_percent.state == ARG_METRIC_UNAVAILABLE &&
+           view->agent_metrics.cpu_share.state == ARG_METRIC_UNAVAILABLE);
     assert(view->run_request.id == id && view->run_request.state == ARG_REQUEST_SUCCEEDED);
+
+    ArgControllerRequest stop = {.kind = ARG_CTL_COMMAND,
+        .data.command = {.type = ARG_COMMAND_STOP, .data.instance = app_id}};
+    ArgRequestId stop_id;
+    fail_snapshot = true;
+    assert(tui.submit(tui.context, &stop, &stop_id) == ARG_OK);
+    uint64_t stop_revision = view->revision;
+    while (advance(&tui)->revision == stop_revision)
+        pause_poll();
+    assert(view->stop_request.id == stop_id && view->stop_request.state == ARG_REQUEST_PENDING);
+    assert(view->instances[0].state == ARG_INSTANCE_UNKNOWN && view->instances[0].id.words[1] == app_id.words[1]);
+    assert(log_matches(log, "Cannot allocate a Process Manager snapshot") == snapshot_errors + 1);
     monitor_tick = 1000000;
+    view = await_instance(&tui, 0, ARG_INSTANCE_STOPPING);
+    assert(!memcmp(&view->instances[0].id, &app_id, sizeof app_id));
+    assert(view->stop_request.id == stop_id && view->stop_request.state == ARG_REQUEST_PENDING);
+    assert(view->instances[1].state == ARG_INSTANCE_RUNNING && view->agent_metrics.monitored == 1);
+    rejected_stop = app_id.words[1];
+    view = await_stop_or_exit(&tui, false);
+    assert(view->stop_request.id == stop_id && view->stop_request.state == ARG_REQUEST_FAILED);
+    rejected_stop = 0;
+    ++clock_offset;
     view = await_instance(&tui, 0, ARG_INSTANCE_RUNNING);
-    assert(view->agent_metrics.monitored == 1 && view->app_metrics.monitored == 1);
+    while (view->instances[0].error.detail) {
+        view = advance(&tui);
+        pause_poll();
+    }
+    assert(view->app_metrics.running == 1 && view->app_metrics.monitored == 1);
+    assert(view->agent_metrics.running == 1 && view->agent_metrics.monitored == 1);
 
     monitor_tick = 0;
     observations[1] = LOST_PID;
@@ -1439,7 +1485,7 @@ static void test_run_observations(ArgActivityLog *log)
     view = await_instance(&tui, 0, ARG_INSTANCE_RUNNING);
 
     run = run_request("codex");
-    assert(tui.submit(tui.context, &run, &id) == ARG_OK && id == 4);
+    assert(tui.submit(tui.context, &run, &id) == ARG_OK && id == stop_id + 1);
     view = await_instance(&tui, 0, ARG_INSTANCE_STARTING);
     assert(view->instances[0].program == codex && view->instances[2].program == codex);
     assert(view->instances[0].id.words[1] == FIRST_INSTANCE + 2);
@@ -1499,6 +1545,7 @@ static void test_run_observations(ArgActivityLog *log)
     assert(log_matches(log, "Process Manager cleanup is busy") == 1);
     assert(fcntl(lock_fd, F_GETFD) == -1 && errno == EBADF);
     fixture_run = chrome_ready = false;
+    clock_offset = 0;
     monitor_root = NULL;
     monitor_tick = 1000000;
     for (size_t i = 0; i < PROCESS_COUNT; ++i) {
@@ -1521,14 +1568,116 @@ static ArgInstanceId launch_running(const ArgTuiController *tui, const char *pro
     return view->instances[0].id;
 }
 
-static const ArgTuiSnapshot *await_stop_or_exit(const ArgTuiController *tui, bool exit)
+static void test_registry_recovery(ArgActivityLog *log)
 {
-    const ArgTuiSnapshot *view;
-    do {
-        view = advance(tui);
+    static const char error[] = "Registry scan collection failed";
+    ArgController *controller = start_run_fixture(log);
+    ArgTuiController tui = arg_controller_tui(controller);
+    const ArgTuiSnapshot *view = await_registry(&tui);
+    assert(collects == 1 && view->programs[0].runtime == ARG_CHECK_PASSED);
+
+    unsigned errors = log_matches(log, error);
+    collect_fails = true;
+    ArgControllerRequest run = run_request("codex");
+    ArgRequestId failed;
+    assert(tui.submit(tui.context, &run, &failed) == ARG_OK);
+    view = await_run(&tui);
+    assert(collects == 2 && launches == 0);
+    assert(view->run_request.state == ARG_REQUEST_FAILED && view->run_request.error.result == ARG_FAILED);
+    assert(strstr(view->run_request.error.detail, error));
+    reject(&tui, run, ARG_UNAVAILABLE);
+
+    ++clock_offset;
+    advance(&tui);
+    view = await_registry(&tui);
+    assert(collects == 3 && launches == 0 && view->programs[0].runtime == ARG_CHECK_UNKNOWN);
+    for (int i = 0; i < 8; ++i) {
+        advance(&tui);
         pause_poll();
-    } while ((exit ? view->exit.request.state : view->stop_request.state) == ARG_REQUEST_PENDING);
-    return view;
+    }
+    assert(collects == 3 && view->programs[0].runtime == ARG_CHECK_UNKNOWN);
+    reject(&tui, run, ARG_UNAVAILABLE);
+
+    collect_fails = false;
+    clock_offset += 12;
+    advance(&tui);
+    view = await_registry(&tui);
+    assert(collects == 4 && view->programs[0].runtime == ARG_CHECK_PASSED);
+    assert(launches == 0 && view->instance_count == 0);
+    assert(view->run_request.id == failed && view->run_request.state == ARG_REQUEST_FAILED);
+    assert(view->run_request.error.result == ARG_FAILED && strstr(view->run_request.error.detail, error));
+    assert(log_matches(log, error) == errors + 1);
+
+    launch_running(&tui, "codex", 0);
+    assert(view->run_request.id == failed + 1 && launches == 1 && launch_generation == 5);
+
+    collect_fails = true;
+    ArgRequestId id;
+    assert(tui.submit(tui.context, &run, &id) == ARG_OK);
+    view = await_run(&tui);
+    assert(collects == 6 && launches == 1 && view->run_request.state == ARG_REQUEST_FAILED);
+    assert(log_matches(log, error) == errors + 2);
+    ArgControllerRequest exit = {.kind = ARG_CTL_EXIT, .data.exit = ARG_EXIT_STOP_ALL};
+    assert(tui.submit(tui.context, &exit, &id) == ARG_OK);
+    view = await_instance(&tui, 0, ARG_INSTANCE_STOPPING);
+    clock_offset += 12;
+    for (int i = 0; i < 8; ++i)
+        assert(advance(&tui)->exit.request.state == ARG_REQUEST_PENDING);
+    assert(collects == 6);
+    observations[0] = EXITED;
+    ++clock_offset;
+    view = await_stop_or_exit(&tui, true);
+    assert(view->exit.request.id == id && view->exit.may_close_tui);
+    clock_offset += 12;
+    advance(&tui);
+    arg_controller_destroy(controller);
+    assert(collects == 6 && fcntl(lock_fd, F_GETFD) == -1 && errno == EBADF);
+    collect_fails = fixture_run = false;
+    clock_offset = 0;
+}
+
+static void test_launch_error_precedence(ArgActivityLog *log)
+{
+    ArgController *controller = start_run_fixture(log);
+    ArgTuiController tui = arg_controller_tui(controller);
+    await_registry(&tui);
+    launch_running(&tui, "codex", 0);
+    unsigned launches_logged = log_matches(log, "Process exec");
+    unsigned scopes_logged = log_matches(log, "Lifecycle scope");
+    ArgControllerRequest run = run_request("codex");
+    ArgRequestId id;
+    assert(tui.submit(tui.context, &run, &id) == ARG_OK);
+    const ArgTuiSnapshot *view = await_instance(&tui, 0, ARG_INSTANCE_STARTING);
+    ArgInstanceId target = view->instances[0].id;
+    lifecycle_scope_error = target.words[1];
+    observations[1] = FAILED;
+    view = await_run(&tui);
+    assert(view->run_request.id == id && view->run_request.state == ARG_REQUEST_FAILED);
+    assert(view->run_request.error.result == ARG_FAILED);
+    char reason[96];
+    snprintf(reason, sizeof reason, "Process exec (result %d, errno %d)", ARG_FAILED, ENOENT);
+    assert(!strcmp(view->run_request.error.detail, reason));
+    assert(view->instances[0].id.words[1] == target.words[1]);
+    assert(view->instances[0].state == ARG_INSTANCE_UNKNOWN);
+    assert(view->instances[0].error.result == ARG_UNAVAILABLE);
+    assert(strstr(view->instances[0].error.detail, "Lifecycle scope"));
+    assert(view->instances[1].state == ARG_INSTANCE_RUNNING && view->instances[1].error.result == ARG_OK);
+
+    for (int i = 0; i < 2; ++i) {
+        ++clock_offset;
+        advance(&tui);
+        /* The poll completion changes the revision after the queueing pump. */
+        uint64_t revision = view->revision;
+        while (advance(&tui)->revision == revision)
+            pause_poll();
+    }
+    assert(log_matches(log, "Process exec") == launches_logged + 1);
+    assert(log_matches(log, "Lifecycle scope") == scopes_logged + 1);
+    assert(view->run_request.id == id && !strcmp(view->run_request.error.detail, reason));
+    arg_controller_destroy(controller);
+    lifecycle_scope_error = 0;
+    fixture_run = false;
+    clock_offset = 0;
 }
 
 static void test_lifecycle_integration(ArgActivityLog *log)
@@ -1679,6 +1828,17 @@ int main(int argc, char **argv)
     assert(sem_init(&resume_scan, 0, 0) == 0);
     assert(sem_init(&poll_waiting, 0, 0) == 0);
     assert(sem_init(&resume_poll, 0, 0) == 0);
+    if (argc == 2) {
+        if (!strcmp(argv[1], "registry-recovery"))
+            test_registry_recovery(log);
+        else if (!strcmp(argv[1], "snapshot-allocation"))
+            test_run_observations(log);
+        else {
+            assert(!strcmp(argv[1], "launch-error"));
+            test_launch_error_precedence(log);
+        }
+        goto cleanup;
+    }
     ArgController *controller = NULL;
     char error[512];
     lock_busy = true;
@@ -1903,14 +2063,16 @@ int main(int argc, char **argv)
     test_run_rejection(log, CHANGED_GENERATION, "generation changed", ARG_UNAVAILABLE);
     test_run_rejection(log, FAILED_RESCAN, "scan collection failed", ARG_FAILED);
     test_run_rejection(log, STALE_RESCAN, "scan publication failed", ARG_FAILED);
-    test_run_rejection(log, PERSISTENT_RESCAN_FAILURE, "scan collection failed", ARG_FAILED);
     test_run_rejection(log, LAUNCH_REJECTED, "Process exec", ARG_FAILED);
+    test_registry_recovery(log);
     test_run_lost_readiness(log);
     test_run_completion(log, LOST_PID);
     test_run_completion(log, FAILED);
     test_run_completion(log, EXITED);
+    test_launch_error_precedence(log);
     test_run_observations(log);
     test_lifecycle_integration(log);
+cleanup:
     arg_log_destroy(log);
     sem_destroy(&resume_poll);
     sem_destroy(&poll_waiting);

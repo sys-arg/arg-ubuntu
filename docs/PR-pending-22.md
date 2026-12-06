@@ -61,6 +61,29 @@ git diff --check
 - Controller 및 집중 테스트의 GCC `-fanalyzer -Werror`와 격리 집중 테스트의 ASan·UBSan·LeakSanitizer가 통과했다. 샌드박스에서 실패한 Registry 테스트의 State I/O 초기화와 LeakSanitizer 스레드 검사는 샌드박스 밖 일반 사용자 권한으로 재실행해 통과했다.
 - 1차 회귀 후 최신 #22 본문, GitHub `dev`, 백엔드 결합 기준 대비 Controller diff 및 `origin/dev` 대비 통합 diff를 대조했다. Controller 구현의 별도 동료 리뷰와 실제 GUI·systemd/cgroup 인수, 제품 성능 측정은 남아 있다.
 
+## 독립 리뷰 후속 수정
+
+기존 Controller 커밋 `179144118c06ce3574862c49c3521cbf6e0ee146` 위에서 백엔드 결합 기준 `f72eaf35733977331a204262c2a2e3648cf0d577`으로 재현한 P2 1건과 P3 2건을 수정했다. 최신 #22 본문과 #37 공개 계약을 대조했다. 제품과 테스트의 공용 헤더 수정은 없었다.
+
+| 결함 | 코드 및 수정 전후 검증 |
+| --- | --- |
+| P2 Registry 연속 실패 | 기존 Controller는 자동 재탐색도 실패한 뒤 시간이 12초 지나도 세 번째 탐색에서 멈췄다. `publish_registry_scan()`이 실패를 게시한 뒤 단조 시계로 1초 후 탐색을 예약하고, `pump()`가 기존 단일 워커에 한 건을 넣는 즉시 Scanning을 게시한다. 매 실패마다 예약 시간을 다시 설정하고, 연속해서 같은 오류는 Activity Log에 한 번 기록한다. Exit 진행과 정리 중에는 재탐색을 보내지 않는다. 네 번째 탐색에서 Ready가 복구되고 새 Run만 다섯 번째 세대로 실행되는 것을 확인했다. 실패한 Run의 ID와 결과는 다음 요청 수락까지 유지됐다. |
+| P3 인스턴스 스냅샷 할당 실패 | 기존 Controller에서는 두 인스턴스 행이 사라졌다. `publish_processes()`가 완성된 스냅샷을 받을 때까지 ID와 Stop 선택에 필요한 정보를 보존한다. 종료가 이미 확인된 행은 유지하고 나머지 행과 PID는 Unknown으로 표시한다. 자원 통계는 Unavailable이고 확인된 Running 및 모니터링 집계는 0이다. 선택 Stop을 받은 뒤 다시 할당이 실패해도 요청과 대상 ID가 유지됐고, Lifecycle 공개 API의 테스트 응답과 다음 성공한 관측으로 상태를 갱신했다. |
+| P3 최초 실행 실패 진단 | 기존 Controller는 같은 관측의 Lifecycle scope 오류만 Run 결과에 게시해 `exec`의 `ENOENT`를 잃었다. `observe_process()`가 Process Manager의 최초 실패를 인스턴스별로 복사하고 `observe_run_result()`가 요청에 연결된 인스턴스의 실패를 우선 사용한다. Lifecycle의 별도 오류는 인스턴스 상태와 Activity Log에 남는다. 두 진단의 재기록 억제와 다른 실행 중인 인스턴스의 상태 보존을 확인했다. |
+
+- 기존 워커·스냅샷·실행 결과 게시를 수정하고, 테스트 백엔드와 할당 실패 주입으로 세 결함을 재현해 집중 회귀를 추가했다. 기존 PTY 테스트로 Stop 선택 유지와 Controller 입출력을 확인했다. [src/controller.c](../src/controller.c) · [tests/test_controller.c](../tests/test_controller.c)
+- Ubuntu 24.04.4 LTS WSL2, Linux 6.18.58.1, GCC 13.3.0, Python 3.12.3 일반 사용자 환경에서 앞 절의 기본 및 `-Werror` 클린 빌드와 `./arg --help`를 확인했다. 두 빌드에서 C 테스트 16개와 Python PTY 25개가 모두 통과했다. C 회귀에 Registry, CPUWeight 및 Monitor가 포함된다.
+- 아래 세 집중 회귀와 인자 없이 실행한 Controller 전체 집중 테스트가 통과했다. Controller와 테스트 소스에 대한 GCC `-fanalyzer -Werror`, 격리 빌드의 ASan·UBSan 및 `ASAN_OPTIONS=detect_leaks=1` 검사, `git diff --check`가 통과했다. 샌드박스가 State I/O 및 LeakSanitizer 스레드 검사를 차단해 해당 검증을 샌드박스 밖 일반 사용자 권한으로 재실행했다.
+
+```bash
+./tests/.build/test_controller registry-recovery
+./tests/.build/test_controller snapshot-allocation
+./tests/.build/test_controller launch-error
+./tests/.build/test_controller
+```
+
+- 실제 Codex·Chrome GUI, systemd User Manager, cgroup v2 인수 및 제품 성능 측정은 백엔드 수정본 반영 후 검증할 범위다.
+
 ## 백엔드 수정 이후 확인할 사항
 
 | 관련 리뷰 | 재검증 조건과 Controller 영향 |
