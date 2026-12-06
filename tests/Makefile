@@ -19,6 +19,10 @@ tests/.build/test_cgroup_manager: LDFLAGS += -Wl,--wrap=write
 tests/.build/test_app_scope: src/app_scope.c include/app_scope.h src/cgroup_manager_internal.h
 tests/.build/test_app_scope: LDFLAGS += -Wl,--wrap=open,--wrap=syscall
 
+# Launch tests use real fork/exec and /proc with isolated systemd/Registry peers.
+tests/.build/test_program_launch: include/process_manager.h include/session_manager.h src/process_manager.c src/session_manager.c
+tests/.build/test_program_launch: LDFLAGS += -Wl,--wrap=stat,--wrap=faccessat,--wrap=execve,--wrap=fork,--wrap=setsid
+
 test-c: $(C_TESTS)
 	@set -e; for test in $(C_TESTS); do echo "$$test"; "$$test"; done
 
@@ -81,6 +85,14 @@ tests/.build/application_registry.o: src/application_registry.c tests/Makefile |
 
 -include tests/.build/application_registry.d
 
+# Explicit real-user integration helper; never run automatically in test-c.
+tests/.build/verify_program_launch: tests/.build/process_manager.o tests/.build/session_manager.o tests/.build/application_registry.o tests/.build/state_io.o tests/.build/cgroup_manager.o tests/.build/resource_controller.o tests/.build/policy_manager.o tests/.build/logger.o
+tests/.build/verify_program_launch: LDLIBS += $(shell pkg-config --libs libsystemd json-c) -pthread
+# Reuse Controller's common recipes when present in the dev merge candidate.
+LAUNCH_OBJECTS := $(filter-out $(CONTROLLER_TEST_MODULES),process_manager session_manager cgroup_manager resource_controller policy_manager logger)
+$(addprefix tests/.build/,$(addsuffix .o,$(LAUNCH_OBJECTS))): tests/.build/%.o: src/%.c tests/Makefile | tests/.build
+	$(CC) $(CPPFLAGS) -Iinclude $(shell pkg-config --cflags libsystemd json-c) $(CFLAGS) -MMD -MP -c $< -o $@
+-include $(addprefix tests/.build/,$(addsuffix .d,$(LAUNCH_OBJECTS)))
 # Opt-in #17 + #20 integration tree only. Base dev does not yet contain #17;
 # see verify_app_scope.c. This helper is never part of automatic test-c.
 APP_SCOPE_VERIFY_SOURCES := src/app_scope.c src/process_manager.c src/session_manager.c src/application_registry.c src/cgroup_manager.c src/resource_controller.c src/state_io.c src/policy_manager.c src/logger.c
