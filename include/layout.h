@@ -1,14 +1,8 @@
 #ifndef ARG_LAYOUT_H
 #define ARG_LAYOUT_H
 
-typedef enum {
-    ARG_LAYOUT_FULL,
-    ARG_LAYOUT_STANDARD,
-    ARG_LAYOUT_COMPACT,
-    ARG_LAYOUT_NARROW,
-    ARG_LAYOUT_SCROLL,
-    ARG_LAYOUT_MINIMAL
-} ArgLayoutMode;
+#include <stdbool.h>
+#include <stddef.h>
 
 typedef struct {
     int row;
@@ -16,13 +10,21 @@ typedef struct {
 } ArgRegion;
 
 typedef struct {
-    ArgLayoutMode mode;
+    int rows;
     int columns;
-    ArgRegion status;
+    int x;
+    int width;
+    int footer;
+    bool minimal;
     ArgRegion activity;
     ArgRegion menu;
+    int row_height;
+    int description_x;
+    size_t first_choice;
+    size_t visible_choices;
+    bool more_choices;
 } ArgLayout;
 
-ArgLayout arg_layout_compute(int rows, int columns);
+ArgLayout arg_layout_compute(int rows, int columns, size_t choices, size_t selected);
 
 #endif

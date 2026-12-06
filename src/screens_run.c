@@ -103,15 +103,16 @@ static ScreenPage install_back(const Screens *ui, const ArgTuiSnapshot *snapshot
 
 void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
+    screen_request(view, "Run request", &snapshot->run_request, ui->run_id);
     if (ui->page == SCREEN_RUN) {
-        screen_choice(view, "Agent");
-        screen_choice(view, "App");
-        screen_choice(view, "Back");
+        screen_choice(view, "Agent", "Launch an AI coding agent");
+        screen_choice(view, "App", "Launch a desktop application");
+        screen_back(view, "Return to main menu");
         if (screens_setup_visible(&snapshot->setup))
-            screen_choice(view, "Installation Status");
+            screen_choice(view, "Installation Status", "Review installation progress");
     } else if (ui->page == SCREEN_RUN_INSTALL) {
-        screen_choice(view, "Cancel");
-        screen_choice(view, "Install and Run");
+        screen_choice(view, "Cancel", "Return to program selection");
+        screen_choice(view, "Install and Run", "Requires automatic installation support");
         screen_line(view, "Install %s using the official installation method?",
                     screen_program_label(snapshot, ui->run_install));
         screen_text(view, "Run resumes after the Controller verifies the program is Ready.");
@@ -120,9 +121,10 @@ void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenV
         for (size_t i = 0; i < snapshot->program_count; ++i) {
             const ArgProgramView *program = &snapshot->programs[i];
             if (program->group == group)
-                screen_choice(view, program->label ? program->label : program->id);
+                screen_choice(view, program->label ? program->label : program->id,
+                              program_status(program));
         }
-        screen_choice(view, "Back");
+        screen_back(view, "Return to group selection");
         for (size_t i = 0; i < snapshot->program_count; ++i) {
             const ArgProgramView *program = &snapshot->programs[i];
             if (program->group != group)
@@ -133,7 +135,6 @@ void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenV
             screen_text(view, program->detail);
         }
     }
-    screen_request(view, "Run request", &snapshot->run_request, ui->run_id);
     screens_setup_summary(ui, &snapshot->setup, view);
 }
 

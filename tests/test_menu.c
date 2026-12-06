@@ -49,15 +49,15 @@ static ArgResult respond(void *data, const ArgInstallResponse *response)
 }
 
 static void press_at(Screens *ui, const ArgTuiSnapshot *snapshot, Recorder *recorder,
-                     int key, size_t columns, size_t height)
+                     int key, size_t columns, size_t height, bool separate_menu)
 {
     ArgTuiController ctl = {.context = recorder, .submit = record, .respond_install = respond};
-    screens_key(ui, snapshot, &ctl, key, columns, height);
+    screens_key(ui, snapshot, &ctl, key, columns, height, separate_menu);
 }
 
 static void press(Screens *ui, const ArgTuiSnapshot *snapshot, Recorder *recorder, int key)
 {
-    press_at(ui, snapshot, recorder, key, 80, 22);
+    press_at(ui, snapshot, recorder, key, 76, 15, true);
 }
 
 static const ArgProgramView run_programs[] = {
@@ -486,18 +486,18 @@ static void test_offscreen_approval_needs_visible_selection(void)
     Recorder recorder = {0};
     Screens ui = {0};
     assert(screens_sync(&ui, &snapshot) && ui.page == SCREEN_APPROVAL);
-    press_at(&ui, &snapshot, &recorder, KEY_DOWN, 40, 4);
-    press_at(&ui, &snapshot, &recorder, KEY_NPAGE, 40, 4);
+    press_at(&ui, &snapshot, &recorder, KEY_DOWN, 40, 4, false);
+    press_at(&ui, &snapshot, &recorder, KEY_NPAGE, 40, 4, false);
     ScreenView hidden = {.columns = 40};
     screens_view(&ui, &snapshot, &hidden);
     assert(screens_top(&ui, &hidden, 4) > hidden.selected_row);
-    press_at(&ui, &snapshot, &recorder, '\n', 40, 4);
+    press_at(&ui, &snapshot, &recorder, '\n', 40, 4, false);
     assert(!recorder.approvals && ui.page == SCREEN_APPROVAL && ui.nav[ui.page].choice == 1);
     ScreenView visible = {.columns = 40};
     screens_view(&ui, &snapshot, &visible);
     size_t top = screens_top(&ui, &visible, 4);
     assert(visible.selected_row >= top && visible.selected_row - top < 4);
-    press_at(&ui, &snapshot, &recorder, '\n', 40, 4);
+    press_at(&ui, &snapshot, &recorder, '\n', 40, 4, false);
     assert(recorder.approvals == 1 && recorder.response.decision == ARG_APPROVAL_ACCEPT);
 }
 

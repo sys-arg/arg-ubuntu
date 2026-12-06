@@ -3,12 +3,12 @@
 #include "menu.h"
 
 const MenuItem arg_menu[MENU_COUNT] = {
-    [MENU_RUN] = {"Run", "Choose an Agent or App to launch in a managed scope."},
-    [MENU_WEIGHT] = {"Weight", "Review and adjust the relative CPU weights for Agents and Apps."},
-    [MENU_MONITOR] = {"Monitor", "View the resource usage of managed scopes."},
-    [MENU_STOP] = {"Stop", "Choose a managed instance to stop."},
-    [MENU_HELP] = {"Help", "Read navigation, screen and Activity Log controls."},
-    [MENU_EXIT] = {"Exit", "Close ARG and restore the terminal."},
+    [MENU_RUN] = {"Run", "Launch an agent or application"},
+    [MENU_WEIGHT] = {"Weight", "Adjust CPU allocation ratio"},
+    [MENU_MONITOR] = {"Monitor", "View group resource usage"},
+    [MENU_STOP] = {"Stop", "Terminate a managed program"},
+    [MENU_HELP] = {"Help", "Explore features and setup"},
+    [MENU_EXIT] = {"Exit", "Close ARG safely"},
 };
 
 int arg_menu_move(int selected, int key)

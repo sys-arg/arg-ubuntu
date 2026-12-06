@@ -13,17 +13,17 @@
 #include "screens_internal.h"
 
 static const char *const titles[SCREEN_COUNT] = {
-    [SCREEN_MAIN] = "Main", [SCREEN_RUN] = "Run",
-    [SCREEN_AGENT] = "Run / Agent", [SCREEN_APP] = "Run / App",
-    [SCREEN_RUN_INSTALL] = "Install and Run", [SCREEN_SETUP] = "Setup",
-    [SCREEN_SETUP_SELECT] = "Select Programs", [SCREEN_SETUP_PROGRESS] = "Installation",
-    [SCREEN_APPROVAL] = "Installation Approval",
-    [SCREEN_WEIGHT] = "Weight", [SCREEN_CUSTOM] = "Weight / Custom",
-    [SCREEN_MONITOR] = "Monitor", [SCREEN_ALL_GROUPS] = "All Groups",
-    [SCREEN_AGENT_GROUP] = "Agent Group", [SCREEN_APP_GROUP] = "App Group",
-    [SCREEN_STOP] = "Stop", [SCREEN_STOP_CONFIRM] = "Confirm Stop",
-    [SCREEN_HELP] = "Help", [SCREEN_HELP_TOPIC] = "Help / Topic",
-    [SCREEN_EXIT] = "Exit", [SCREEN_EXIT_WAIT] = "Exit",
+    [SCREEN_MAIN] = "SELECT A FEATURE", [SCREEN_RUN] = "SELECT A GROUP",
+    [SCREEN_AGENT] = "SELECT AN AGENT", [SCREEN_APP] = "SELECT AN APPLICATION",
+    [SCREEN_RUN_INSTALL] = "INSTALL REQUIRED PROGRAMS", [SCREEN_SETUP] = "INITIAL SETUP",
+    [SCREEN_SETUP_SELECT] = "CHOOSE PROGRAMS", [SCREEN_SETUP_PROGRESS] = "INSTALLATION",
+    [SCREEN_APPROVAL] = "INSTALLATION APPROVAL",
+    [SCREEN_WEIGHT] = "CPU WEIGHT", [SCREEN_CUSTOM] = "CUSTOM CPU WEIGHT",
+    [SCREEN_MONITOR] = "SELECT MONITORING TARGET", [SCREEN_ALL_GROUPS] = "RESOURCE MONITOR",
+    [SCREEN_AGENT_GROUP] = "RESOURCE MONITOR", [SCREEN_APP_GROUP] = "RESOURCE MONITOR",
+    [SCREEN_STOP] = "STOP A RUNNING PROGRAM", [SCREEN_STOP_CONFIRM] = "CONFIRM STOP",
+    [SCREEN_HELP] = "HELP", [SCREEN_HELP_TOPIC] = "HELP",
+    [SCREEN_EXIT] = "EXIT ARG", [SCREEN_EXIT_WAIT] = "EXIT ARG",
 };
 
 static const ScreenPage main_pages[MENU_COUNT] = {
@@ -36,7 +36,7 @@ const char *screens_title(const Screens *ui, const ArgTuiSnapshot *snapshot)
 {
     if (ui->page == SCREEN_APPROVAL && snapshot->setup.approval) {
         static const char *const approval_titles[] = {
-            "License Approval", "System Package Approval", "VS Code Fallback Approval",
+            "LICENSE APPROVAL", "SYSTEM PACKAGE INSTALLATION", "VS CODE FALLBACK APPROVAL",
         };
         return approval_titles[snapshot->setup.approval->kind];
     }
@@ -87,7 +87,7 @@ bool screen_enter(int key)
 }
 
 static void emit(ScreenView *view, const char *text, size_t bytes, size_t offset,
-                 bool selected, bool description)
+                 ThemeColor color)
 {
     if (view->lines < view->anchor.line ||
         (view->lines == view->anchor.line && offset <= view->anchor.byte))
@@ -95,13 +95,13 @@ static void emit(ScreenView *view, const char *text, size_t bytes, size_t offset
     if (view->capture && view->rows == view->capture_row)
         view->captured = (ScreenAnchor){view->lines, offset};
     if (view->draw)
-        view->draw(view->context, view->rows, selected, description, text, bytes);
+        view->draw(view->context, view->rows, color, text, bytes);
     ++view->rows;
 }
 
 /* Wrap descriptive text on word boundaries, or at a character boundary
  * for long tokens such as URLs. The common TUI still clips terminal output. */
-void screen_text(ScreenView *view, const char *text)
+static void text_rows(ScreenView *view, const char *text, ThemeColor color)
 {
     if (!text || !*text)
         return;
@@ -132,7 +132,7 @@ void screen_text(ScreenView *view, const char *text)
         }
         if (*end && *end != '\n' && *end != ' ' && space)
             end = space;
-        emit(view, text, (size_t)(end - text), (size_t)(text - start), false, true);
+        emit(view, text, (size_t)(end - text), (size_t)(text - start), color);
         text = end;
         while (*text == ' ')
             ++text;
@@ -140,6 +140,16 @@ void screen_text(ScreenView *view, const char *text)
             ++text;
     }
     ++view->lines;
+}
+
+void screen_text(ScreenView *view, const char *text)
+{
+    text_rows(view, text, THEME_NORMAL);
+}
+
+void screen_heading(ScreenView *view, const char *text)
+{
+    text_rows(view, text, THEME_TITLE);
 }
 
 void screen_line(ScreenView *view, const char *format, ...)
@@ -152,13 +162,24 @@ void screen_line(ScreenView *view, const char *format, ...)
     screen_text(view, text);
 }
 
-void screen_choice(ScreenView *view, const char *text)
+void screen_choice(ScreenView *view, const char *label, const char *description)
 {
-    bool selected = view->choices++ == view->selected;
-    if (selected)
-        view->selected_row = view->rows;
-    emit(view, text, strlen(text), 0, selected, false);
+    size_t index = view->choices++;
+    bool selected = index == view->selected;
+    if (view->separate_menu) {
+        if (view->draw_choice)
+            view->draw_choice(view->context, index, selected, label, description);
+    } else {
+        if (selected)
+            view->selected_row = view->rows;
+        emit(view, label, strlen(label), 0, selected ? THEME_SELECTED : THEME_NORMAL);
+    }
     ++view->lines;
+}
+
+void screen_back(ScreenView *view, const char *description)
+{
+    screen_choice(view, "Back", description);
 }
 
 const char *screen_result(ArgResult result)
@@ -231,6 +252,14 @@ const char *screen_program_label(const ArgTuiSnapshot *snapshot, ArgProgramId id
     return program && program->label ? program->label : (id ? id : "Unknown program");
 }
 
+size_t screen_active_instances(const ArgTuiSnapshot *snapshot)
+{
+    size_t active = 0;
+    for (size_t i = 0; i < snapshot->instance_count; ++i)
+        active += !snapshot->instances[i].termination_confirmed;
+    return active;
+}
+
 void screens_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
     const ScreenNav *nav = current_nav(ui);
@@ -271,7 +300,7 @@ size_t screens_top(const Screens *ui, const ScreenView *view, size_t height)
     if (nav->browsing)
         return view->anchored_row;
     size_t top = nav->top < view->rows ? nav->top : (view->rows ? view->rows - 1 : 0);
-    if (view->choices && height) {
+    if (!view->separate_menu && view->choices && height) {
         size_t row = view->selected_row;
         if (row < top)
             top = row;
@@ -285,7 +314,7 @@ static void navigate(Screens *ui, ScreenNav *nav, const ArgTuiSnapshot *snapshot
                      const ScreenView *view, int key, size_t height)
 {
     size_t top = screens_top(ui, view, height);
-    if (key == KEY_PPAGE || key == KEY_NPAGE || (!view->choices &&
+    if (key == KEY_PPAGE || key == KEY_NPAGE || (view->choices <= 1 &&
         (key == KEY_HOME || key == KEY_END))) {
         if (!height || !view->rows)
             return;
@@ -300,7 +329,8 @@ static void navigate(Screens *ui, ScreenNav *nav, const ArgTuiSnapshot *snapshot
             top = last - top < height ? last : top + height;
         else
             return;
-        ScreenView probe = {.columns = view->columns, .capture = true, .capture_row = top};
+        ScreenView probe = {.columns = view->columns, .separate_menu = view->separate_menu,
+                            .capture = true, .capture_row = top};
         screens_view(ui, snapshot, &probe);
         nav->anchor = probe.captured;
         nav->browsing = true;
@@ -334,19 +364,23 @@ static void navigate(Screens *ui, ScreenNav *nav, const ArgTuiSnapshot *snapshot
 }
 
 void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
-                 const ArgTuiController *ctl, int key, size_t columns, size_t height)
+                 const ArgTuiController *ctl, int key, size_t columns,
+                 size_t height, bool separate_menu)
 {
     bool back = key == 27;
     bool enter = screen_enter(key);
-    if (enter && !height)
+    if (enter && !height && !separate_menu)
         return;
     if (ui->page == SCREEN_CUSTOM) {
-        screens_weight_action(ui, snapshot, ctl, key);
-        if (key != KEY_PPAGE && key != KEY_NPAGE && key != KEY_HOME && key != KEY_END)
+        if (key == KEY_LEFT || key == KEY_RIGHT) {
+            screens_weight_action(ui, snapshot, ctl, key);
+            return;
+        }
+        if (key == KEY_HOME || key == KEY_END)
             return;
     }
     if (!back) {
-        ScreenView view = {.columns = columns};
+        ScreenView view = {.columns = columns, .separate_menu = separate_menu};
         screens_view(ui, snapshot, &view);
         ScreenNav *nav = ui->page == SCREEN_HELP_TOPIC ? &ui->help_topic_nav[ui->help_topic] :
                          &ui->nav[ui->page];
@@ -358,7 +392,8 @@ void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
             size_t top = screens_top(ui, &view, height);
             if (nav->choice >= view.choices)
                 return;
-            if (view.selected_row < top || view.selected_row - top >= height) {
+            if (!separate_menu &&
+                (view.selected_row < top || view.selected_row - top >= height)) {
                 nav->browsing = false;
                 return;
             }
@@ -372,7 +407,7 @@ void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
     case SCREEN_SETUP: case SCREEN_SETUP_SELECT: case SCREEN_SETUP_PROGRESS: case SCREEN_APPROVAL:
         screens_setup_action(ui, snapshot, ctl, back);
         break;
-    case SCREEN_WEIGHT:
+    case SCREEN_WEIGHT: case SCREEN_CUSTOM:
         screens_weight_action(ui, snapshot, ctl, key);
         break;
     case SCREEN_MONITOR: case SCREEN_ALL_GROUPS: case SCREEN_AGENT_GROUP: case SCREEN_APP_GROUP:

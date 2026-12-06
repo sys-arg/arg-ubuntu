@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define CHROME_START_URL "https://www.google.com/"
+
 extern char **environ;
 
 typedef struct {
@@ -342,7 +344,7 @@ ArgResult arg_process_launch(ArgProcessManager *manager, const ArgRegistry *regi
     } else {
         argv[at++] = path; argv[at++] = profile;
         argv[at++] = "--no-first-run"; argv[at++] = "--no-default-browser-check";
-        argv[at++] = "--new-window"; argv[at++] = "about:blank";
+        argv[at++] = "--new-window"; argv[at++] = CHROME_START_URL;
     }
     argv[at] = NULL;
     ArgResult prepared = arg_resource_prepare(manager->resource);
@@ -483,7 +485,8 @@ static bool pm_chrome_main(pid_t pid, const char *profile)
         const char *tail = strstr(text, " --user-data-dir=");
         char flattened[ARG_SESSION_PATH_MAX + 128];
         snprintf(flattened, sizeof flattened,
-                 " %s --no-first-run --no-default-browser-check --new-window about:blank", expected);
+                 " %s --no-first-run --no-default-browser-check --new-window " CHROME_START_URL,
+                 expected);
         if (tail && text[0] == '/' && !memchr(text, ' ', (size_t)(tail - text)) &&
             !strcmp(tail, flattened)) return true;
     }

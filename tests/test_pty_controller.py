@@ -31,7 +31,7 @@ class ControllerPtyTest(unittest.TestCase):
             check=True,
         )
 
-    def start(self, mode):
+    def start(self, mode, driver=None):
         self.master, self.slave = pty.openpty()
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
@@ -44,14 +44,14 @@ class ControllerPtyTest(unittest.TestCase):
             env.pop(key, None)
         try:
             self.process = subprocess.Popen(
-                [self.driver, str(read_end), mode], stdin=self.slave, stdout=self.slave,
+                [driver or self.driver, str(read_end), mode], stdin=self.slave, stdout=self.slave,
                 stderr=subprocess.PIPE, pass_fds=(read_end,), env=env,
             )
         finally:
             os.close(read_end)
         self.addCleanup(self.process.stderr.close)
         self.addCleanup(self.finish)
-        self.read_until(b"ARG / Main / Standard")
+        self.read_until(b"SELECT A FEATURE")
 
     def finish(self):
         if self.process.poll() is None:
@@ -86,12 +86,12 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.master, b"\x1bOF\r")
         self.read_until(b"Stop All and Exit")
         os.write(self.master, b"\x1b")
-        self.read_until(b"Activity Log")
+        self.read_until(b"ACTIVITY LOG")
         os.write(self.commands, b"p")
         self.read_until(b"Exit pending")
         self.set_size(60, 20)
         self.process.send_signal(signal.SIGWINCH)
-        self.read_until(b"Compact")
+        self.read_until(b"SELECT A FEATURE")
         self.assertIsNone(self.process.poll())
         os.write(self.commands, b"f")
         self.read_until(b"artially complete")  # curses can reuse the first 'p' in 'pending'
@@ -99,7 +99,7 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.commands, b"c")
         # Enter the still-responsive Help screen while waiting for permission to close.
         os.write(self.master, b"\x1bOF\x1bOA\r")
-        self.read_until(b"Esc: Back")
+        self.read_until(b"How to launch managed programs")
         self.assertIsNone(self.process.poll())
         os.write(self.commands, b"x")
         self.expect_exit(b"released=0 restored=0 failed=0\n")
@@ -112,7 +112,7 @@ class ControllerPtyTest(unittest.TestCase):
         self.set_size(60, 20)
         self.process.send_signal(signal.SIGWINCH)
         os.write(self.commands, b"r")
-        self.read_until(b"ARG / Main / Compact")
+        self.read_until(b"SELECT A FEATURE")
         os.write(self.commands, b"k")
         self.expect_exit(b"released=1 restored=1 failed=0\n")
 
@@ -127,6 +127,71 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.commands, b"r")
         self.expect_exit(b"released=1 restored=0 failed=1\n")
         self.assertNotIn(b"\x1b[?1049h", self.drain())
+
+    def test_exit_verification_failure_keeps_tui_for_retry(self):
+        self.start("exit-verification", "tests/.build/test_controller")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOB\r")
+        frame = self.read_until(b"Cannot verify arg.slice ownership")
+        self.assertNotIn(b"\x1b[?1049l", frame)
+        self.assertIsNone(self.process.poll())
+
+        self.set_size(60, 20)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"Cannot verify arg.slice ownership")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Close ARG safely")
+        os.write(self.master, b"\x1bOF\x1bOA\r")
+        self.read_until(b"How to launch managed programs")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Close ARG safely")
+
+        os.write(self.commands, b"o")
+        self.assertTrue(select.select([self.process.stderr], [], [], 5)[0])
+        self.assertEqual(self.process.stderr.readline(), b"ownership restored\n")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOH\x1bOB\r")
+        self.expect_exit(b"")
+
+    def test_input_and_resize_while_process_poll_is_blocked(self):
+        self.start("process-poll", "tests/.build/test_controller")
+        os.write(self.master, b"\r")
+        self.read_until(b"SELECT A GROUP")
+        os.write(self.master, b"\r")
+        self.read_until(b"Installed / Ready")
+        os.write(self.master, b"\r")
+        self.read_until(b"Run request: Pending")
+        stderr = self.process.stderr
+        self.assertTrue(select.select([stderr], [], [], 5)[0])
+        self.assertEqual(stderr.readline(), b"poll entered\n")
+
+        self.set_size(60, 20)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"SELECT AN AGENT")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Launch a desktop application")
+        os.write(self.master, b"\r")
+        self.read_until(b"Codex CLI")
+        self.assertIsNone(self.process.poll())
+
+        self.set_size(80, 24)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"SELECT AN AGENT")
+        os.write(self.commands, b"r")
+        self.read_until(b"Succeeded")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Launch a desktop application")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Close ARG safely")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOB\r")
+        self.read_until(b"Exit pending")
+        self.assertIsNone(self.process.poll())
+        os.write(self.commands, b"e")
+        self.expect_exit(b"")
 
 
 if __name__ == "__main__":
