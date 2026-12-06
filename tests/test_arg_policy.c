@@ -5,13 +5,33 @@
  * Temporary XDG paths are private to this process. The default build uses a
  * cgroup test double; ARG_POLICY_INTEGRATION explicitly uses real systemd.
  */
+#ifndef ARG_POLICY_INTEGRATION
+#define arg_state_runtime_open host_state_runtime_open
+#endif
 #include "../src/state_io.c"
+#ifndef ARG_POLICY_INTEGRATION
+#undef arg_state_runtime_open
+static int recovery_fixture;
+int arg_state_runtime_open(void);
+#endif
 #include "../src/policy_manager.c"
 #include "../src/logger.c"
+#ifndef ARG_POLICY_INTEGRATION
+static int fixture_recovery_unlink(int directory, const char *name, int flags);
+static ArgResult fixture_recovery_write(int directory, const char *name,
+                                        const void *data, size_t size);
+#define unlinkat fixture_recovery_unlink
+#define arg_state_write_at fixture_recovery_write
+#endif
 #include "../src/resource_controller.c"
+#ifndef ARG_POLICY_INTEGRATION
+#undef unlinkat
+#undef arg_state_write_at
+#endif
 
 #include <assert.h>
 #include <limits.h>
+#include <sys/wait.h>
 
 static void expect_weights(ArgPolicySelection selection, uint64_t agent,
                             uint64_t app)
@@ -164,6 +184,48 @@ static void test_storage(void)
 
 
 #ifndef ARG_POLICY_INTEGRATION
+static unsigned app_cleanup_calls;
+static unsigned app_cleanup_failures;
+static bool fail_unsent_record;
+
+static int fixture_recovery_unlink(int directory, const char *name, int flags)
+{
+    if (strcmp(name, records[1]) == 0) {
+        ++app_cleanup_calls;
+        if (app_cleanup_failures) {
+            --app_cleanup_failures;
+            errno = EIO;
+            return -1;
+        }
+    }
+    return unlinkat(directory, name, flags);
+}
+
+static ArgResult fixture_recovery_write(int directory, const char *name,
+                                        const void *data, size_t size)
+{
+    const WeightRecord *record = data;
+    if (fail_unsent_record && size == sizeof *record && strcmp(name, records[1]) == 0 &&
+        record->magic == WEIGHT_RECORD_UNSENT_MAGIC) {
+        errno = EIO;
+        return ARG_FAILED;
+    }
+    return arg_state_write_at(directory, name, data, size);
+}
+
+int arg_state_runtime_open(void)
+{
+    return fcntl(recovery_fixture, F_DUPFD_CLOEXEC, 0);
+}
+
+bool arg_cgroup_slice_start_pending(const ArgCgroupManager *manager)
+{
+    (void)manager;
+    return false;
+}
+
+struct ArgCgroupManager { int unused; };
+
 static struct {
     uint64_t weights[3];
     ArgCgroupResult errors[3];
@@ -185,6 +247,7 @@ static struct {
     unsigned rollback_observations;
     bool rollback_started;
     bool remove_agent_during_repair;
+    bool die_during_write;
     unsigned starts[3];
     unsigned writes[3];
     unsigned requests;
@@ -238,12 +301,18 @@ ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
     if (fake.prewrite_retry)
         return failure(error, ARG_CGROUP_RETRY, ETIMEDOUT, "GetUnit timed out before write");
     *may_have_sent = true;
+    if (fake.die_during_write)
+        _exit(77);
     ++fake.writes[i];
     ++fake.requests;
-    if (unit->invocation_id[0] != fake.generation[i])
+    if (unit->invocation_id[0] != fake.generation[i]) {
+        *may_have_sent = false;
         return failure(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Recreated");
-    if ((i == 2 && fake.deny_app) || (weight == 100 && fake.deny_rollback))
+    }
+    if ((i == 2 && fake.deny_app) || (weight == 100 && fake.deny_rollback)) {
+        *may_have_sent = false;
         return failure(error, ARG_CGROUP_DENIED, EACCES, "Denied");
+    }
     if (i == 1 && weight == 100 && fake.rollback_case) {
         fake.rollback_started = true;
         fake.weights[1] = fake.rollback_case == 1 ? 325 : 100;
@@ -300,6 +369,9 @@ ArgCgroupResult arg_cgroup_ensure_slices(ArgCgroupManager *manager, uint64_t par
 static void reset_fake(ArgResourceController *controller)
 {
     memset(&fake, 0, sizeof fake);
+    controller->recovery = recovery_fixture;
+    for (size_t i = 0; i < sizeof records / sizeof *records; ++i)
+        assert(unlinkat(recovery_fixture, records[i], 0) == 0 || errno == ENOENT);
     for (int i = 0; i < 3; ++i) {
         fake.exists[i] = true;
         fake.generation[i] = 1;
@@ -367,6 +439,175 @@ static void test_review_boundaries(unsigned which)
         assert(arg_resource_prepare(&controller) == ARG_OK && fake.starts[1] == 1);
     }
     printf("review boundary %u passed\n", which);
+}
+
+static void test_rejected_write_cleanup(void)
+{
+    ArgStateIo state = {.roots[ARG_STATE_ROOT] = recovery_fixture};
+    ArgCgroupManager manager = {0};
+    ArgResourceController seed = {0};
+    reset_fake(&seed);
+    ArgResourceController *controller;
+    assert(arg_resource_create(&manager, &state, &controller) == ARG_OK);
+    fake.deny_app = true;
+    app_cleanup_calls = 0;
+    app_cleanup_failures = 1;
+    ArgResult status = arg_resource_apply(controller, (ArgPolicySelection){ARG_POLICY_TO_APP, 0});
+    assert(fake.requests == 1 && fake.weights[2] == 100);
+    if (status != ARG_FAILED)
+        fprintf(stderr, "Denied App weight: result=%d cleanup attempts=%u weight=%" PRIu64 "\n",
+                status, app_cleanup_calls, fake.weights[2]);
+    assert(status == ARG_FAILED && app_cleanup_calls == 2);
+    ArgPolicyResult observed;
+    assert(arg_resource_get(controller, &observed) == ARG_OK &&
+           observed.verification == ARG_POLICY_MISMATCH && !observed.mutation_pending);
+    assert(arg_resource_apply(controller, (ArgPolicySelection){ARG_POLICY_TO_AGENT, 0}) == ARG_OK);
+    assert(fake.weights[1] == 400 && fake.weights[2] == 100);
+    arg_resource_destroy(controller);
+    assert(unlinkat(recovery_fixture, "policy-v1.conf", 0) == 0);
+    puts("Denied App write cleanup recovered without observing its target");
+}
+
+static void test_rejected_cleanup_restart(void)
+{
+    const ArgPolicySelection app = {ARG_POLICY_TO_APP, 0};
+    const ArgPolicySelection agent = {ARG_POLICY_TO_AGENT, 0};
+    ArgStateIo first = {.roots[ARG_STATE_ROOT] = recovery_fixture};
+    assert(mkdirat(recovery_fixture, "cleanup-xdg", 0700) == 0);
+    int directory = openat(recovery_fixture, "cleanup-xdg", O_RDONLY | O_DIRECTORY);
+    assert(directory >= 0);
+    ArgStateIo second = {.roots[ARG_STATE_ROOT] = directory};
+    ArgCgroupManager manager = {0};
+    ArgResourceController seed = {0};
+    ArgResourceController *controller;
+    ArgPolicyResult observed;
+
+    for (unsigned persist_fails = 0; persist_fails < 2; ++persist_fails) {
+        reset_fake(&seed);
+        fake.deny_app = true;
+        fail_unsent_record = persist_fails;
+        app_cleanup_failures = UINT_MAX;
+        assert(arg_resource_create(&manager, &first, &controller) == ARG_OK);
+        assert(arg_resource_apply(controller, app) == ARG_BUSY);
+        assert(arg_resource_apply(controller, agent) == ARG_BUSY);
+        assert(arg_resource_prepare(controller) == ARG_BUSY);
+        assert(arg_resource_get(controller, &observed) == ARG_OK &&
+               !observed.mutation_pending && observed.verification == ARG_POLICY_PENDING &&
+               observed.preparation_error.system_errno == EIO &&
+               strstr(observed.preparation_error.message, "confirmed unsent"));
+        assert(fake.requests == 1 && fake.weights[2] == 100);
+        arg_resource_destroy(controller);
+
+        app_cleanup_failures = 0;
+        fail_unsent_record = false;
+        unsigned attempts = app_cleanup_calls;
+        assert(arg_resource_create(&manager, &second, &controller) == ARG_OK);
+        assert(arg_resource_apply(controller, agent) == ARG_BUSY);
+        if (persist_fails) {
+            /* The surviving v1 record cannot prove the rejection. */
+            assert(arg_resource_prepare(controller) == ARG_BUSY);
+            assert(arg_resource_get(controller, &observed) == ARG_OK &&
+                   observed.mutation_pending);
+            assert(fake.requests == 1 && app_cleanup_calls == attempts);
+        } else {
+            assert(arg_resource_prepare(controller) == ARG_OK);
+            assert(fake.requests == 1 && app_cleanup_calls == attempts + 1);
+            assert(arg_resource_apply(controller, agent) == ARG_OK);
+            assert(fake.weights[1] == 400 && fake.weights[2] == 100);
+            assert(unlinkat(directory, "policy-v1.conf", 0) == 0);
+        }
+        arg_resource_destroy(controller);
+    }
+    assert(unlinkat(recovery_fixture, records[1], 0) == 0);
+    assert(unlinkat(recovery_fixture, "policy-v1.conf", 0) == 0);
+    close(directory);
+    assert(unlinkat(recovery_fixture, "cleanup-xdg", AT_REMOVEDIR) == 0);
+    puts("Confirmed unsent recovery survives restart; failed marker replacement preserves v1 protection");
+}
+
+static void test_recovery(void)
+{
+    const ArgPolicySelection custom = {ARG_POLICY_CUSTOM, 65};
+    const ArgPolicySelection competing = {ARG_POLICY_TO_AGENT, 0};
+    assert(mkdirat(recovery_fixture, "xdg-a", 0700) == 0);
+    assert(mkdirat(recovery_fixture, "xdg-b", 0700) == 0);
+    ArgStateIo first = {.roots[ARG_STATE_ROOT] =
+        openat(recovery_fixture, "xdg-a", O_RDONLY | O_DIRECTORY)};
+    ArgStateIo second = {.roots[ARG_STATE_ROOT] =
+        openat(recovery_fixture, "xdg-b", O_RDONLY | O_DIRECTORY)};
+    assert(first.roots[0] >= 0 && second.roots[0] >= 0);
+    ArgCgroupManager manager = {0};
+    ArgResourceController seed = {0};
+    ArgResourceController *controller;
+    ArgPolicyResult observed;
+
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        reset_fake(&seed);
+        assert(arg_policy_save(&first, custom) == ARG_OK);
+        assert(arg_resource_create(&manager, &first, &controller) == ARG_OK);
+        fake.defer_update = scenario == 0;
+        fake.defer_rollback = fake.deny_app = scenario == 1;
+        fake.defer_parent = scenario == 2;
+        if (fake.defer_parent)
+            fake.errors[0] = ARG_CGROUP_MISSING;
+        assert(arg_resource_prepare(controller) == ARG_BUSY);
+        assert(arg_resource_get(controller, &observed) == ARG_OK && observed.mutation_pending);
+        arg_resource_destroy(controller);
+
+        unsigned writes = fake.requests;
+        unsigned index = scenario == 2 ? 0 : 1;
+        uint64_t target = scenario == 0 ? 325 : 100;
+        assert(arg_resource_create(&manager, scenario == 0 ? &second : &first,
+                                   &controller) == ARG_OK);
+        assert(arg_resource_apply(controller, competing) == ARG_BUSY);
+        assert(arg_resource_prepare(controller) == ARG_BUSY && fake.requests == writes);
+        fake.errors[index] = ARG_CGROUP_OK;
+        fake.weights[index] = target;
+        ++fake.generation[index];
+        assert(arg_resource_prepare(controller) == ARG_BUSY && fake.requests == writes);
+        --fake.generation[index];
+        fake.defer_update = fake.defer_rollback = fake.deny_app = fake.defer_parent = false;
+        assert(arg_resource_prepare(controller) == ARG_OK);
+        assert(arg_resource_get(controller, &observed) == ARG_OK && !observed.mutation_pending);
+        if (scenario != 0)
+            assert(observed.desired_selection.mode == ARG_POLICY_CUSTOM &&
+                   observed.desired_selection.agent_percent == 65);
+        assert(arg_resource_apply(controller, competing) == ARG_OK);
+        arg_resource_destroy(controller);
+    }
+
+    reset_fake(&seed);
+    assert(arg_resource_create(&manager, &first, &controller) == ARG_OK);
+    assert(mkdirat(recovery_fixture, records[0], 0700) == 0);
+    assert(arg_resource_apply(controller, custom) == ARG_FAILED && fake.requests == 0);
+    assert(unlinkat(recovery_fixture, records[0], AT_REMOVEDIR) == 0);
+    arg_resource_destroy(controller);
+
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(arg_resource_create(&manager, &first, &controller) == ARG_OK);
+        fake.die_during_write = true;
+        arg_resource_apply(controller, custom);
+        _exit(78);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 77);
+    assert(arg_resource_create(&manager, &second, &controller) == ARG_OK);
+    assert(arg_resource_prepare(controller) == ARG_BUSY && fake.requests == 0);
+    assert(arg_resource_apply(controller, competing) == ARG_BUSY);
+    arg_resource_destroy(controller);
+    assert(arg_state_write_at(recovery_fixture, records[0], "bad", 3) == ARG_OK);
+    assert(arg_resource_create(&manager, &second, &controller) == ARG_FAILED);
+    assert(fake.requests == 0);
+    assert(unlinkat(recovery_fixture, records[0], 0) == 0);
+    assert(unlinkat(first.roots[0], "policy-v1.conf", 0) == 0);
+    assert(unlinkat(second.roots[0], "policy-v1.conf", 0) == 0);
+    close(first.roots[0]);
+    close(second.roots[0]);
+    assert(unlinkat(recovery_fixture, "xdg-a", AT_REMOVEDIR) == 0);
+    assert(unlinkat(recovery_fixture, "xdg-b", AT_REMOVEDIR) == 0);
+    puts("CPUWeight restart recovery, pre-send record, and corrupt record tests passed");
 }
 
 static void test_resource(void)
@@ -438,6 +679,7 @@ static void test_resource(void)
     assert(arg_resource_apply(&controller, (ArgPolicySelection){ARG_POLICY_TO_APP, 0}) ==
            ARG_BUSY);
     fake.missing_stays = false;
+    fake.errors[1] = ARG_CGROUP_OK;
     assert(arg_resource_prepare(&controller) == ARG_OK);
 
     reset_fake(&controller);
@@ -556,19 +798,41 @@ static void test_resource(void);
 int main(void)
 {
 #ifndef ARG_POLICY_INTEGRATION
+    char recovery_path[] = "/tmp/arg-policy-recovery.XXXXXX";
+    assert(mkdtemp(recovery_path));
+    recovery_fixture = open(recovery_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(recovery_fixture >= 0);
     const char *selected = getenv("ARG_POLICY_REVIEW_CASE");
     if (selected) {
         unsigned which = (unsigned)strtoul(selected, NULL, 10);
-        assert(which >= 1 && which <= 4);
-        test_review_boundaries(which);
-        return 0;
+        assert(which >= 1 && which <= 6);
+        if (which == 6)
+            test_rejected_cleanup_restart();
+        else if (which == 5)
+            test_rejected_write_cleanup();
+        else
+            test_review_boundaries(which);
+    } else {
+        for (unsigned which = 1; which <= 4; ++which) test_review_boundaries(which);
     }
-    for (unsigned which = 1; which <= 4; ++which) test_review_boundaries(which);
+    if (!selected) {
 #endif
     test_resource();
     test_conversion();
     test_policy_log();
     test_storage();
+#ifndef ARG_POLICY_INTEGRATION
+    }
+    if (!selected) {
+        test_recovery();
+        test_rejected_write_cleanup();
+        test_rejected_cleanup_restart();
+    }
+    for (size_t i = 0; i < sizeof records / sizeof *records; ++i)
+        assert(unlinkat(recovery_fixture, records[i], 0) == 0 || errno == ENOENT);
+    close(recovery_fixture);
+    assert(rmdir(recovery_path) == 0);
+#endif
     puts("policy conversion and persistent selection tests passed");
 }
 

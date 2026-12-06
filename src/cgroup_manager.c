@@ -288,6 +288,7 @@ struct ArgCgroupManager {
     int root_fd;
     char base[ARG_CGROUP_PATH_MAX];
     char owner[97];
+    bool slice_start_pending[3];
 };
 
 static ArgCgroupResult report(ArgCgroupError *error, ArgCgroupResult result,
@@ -316,6 +317,62 @@ static ArgCgroupResult bus_result(ArgCgroupError *error, int result,
     }
     return report(error, mapped, -result,
                   bus_error->message ? bus_error->message : strerror(-result));
+}
+
+static bool mutation_rejected(const sd_bus_error *error)
+{
+    return sd_bus_error_has_name(error, SD_BUS_ERROR_ACCESS_DENIED) ||
+           sd_bus_error_has_name(error, SD_BUS_ERROR_INVALID_ARGS) ||
+           sd_bus_error_has_name(error, "org.freedesktop.systemd1.NoSuchUnit") ||
+           sd_bus_error_has_name(error, "org.freedesktop.systemd1.UnitExists");
+}
+
+static int get_unit(ArgCgroupManager *manager, const char *name,
+                    sd_bus_error *error, sd_bus_message **reply)
+{
+    return sd_bus_call_method(manager->bus, SYSTEMD_DEST, SYSTEMD_PATH,
+                              MANAGER_IFACE, "GetUnit", error, reply, "s", name);
+}
+
+static ArgCgroupResult parent_unit_absent(ArgCgroupManager *manager, ArgCgroupError *error)
+{
+    sd_bus_error bus_error = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    int r = get_unit(manager, "arg.slice", &bus_error, &reply);
+    ArgCgroupResult result;
+    if (sd_bus_error_has_name(&bus_error, "org.freedesktop.systemd1.NoSuchUnit"))
+        result = report(error, ARG_CGROUP_OK, 0, "ARG parent Unit absent");
+    else if (r < 0)
+        result = bus_result(error, r, &bus_error);
+    else
+        result = report(error, ARG_CGROUP_RETRY, EBUSY, "ARG parent Unit exists");
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&bus_error);
+    return result;
+}
+
+ArgCgroupResult arg_cgroup_confirm_absence(ArgCgroupManager *manager, ArgCgroupError *error)
+{
+    if (!error)
+        return ARG_CGROUP_INVALID;
+    if (!manager)
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Manager required");
+    ArgCgroupResult result = parent_unit_absent(manager, error);
+    if (result != ARG_CGROUP_OK)
+        return result;
+    FILE *base;
+    result = open_file(manager->root_fd, manager->base, ".", &base);
+    if (result != ARG_CGROUP_OK)
+        return report(error, result, errno, "User Manager cgroup directory");
+    struct stat info;
+    int r = fstatat(fileno(base), "arg.slice", &info, AT_SYMLINK_NOFOLLOW);
+    int number = errno;
+    fclose(base);
+    if (r == 0)
+        return report(error, ARG_CGROUP_RETRY, EBUSY, "ARG parent cgroup exists");
+    if (number != ENOENT)
+        return report(error, io_result(number), number, "ARG parent cgroup lookup");
+    return parent_unit_absent(manager, error);
 }
 
 static bool child_path(const char *parent, const char *child)
@@ -434,9 +491,7 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *manager, const char *name,
     }
     sd_bus_message *reply = NULL;
     sd_bus_error bus_error = SD_BUS_ERROR_NULL;
-    int r = sd_bus_call_method(manager->bus, SYSTEMD_DEST, SYSTEMD_PATH,
-                               MANAGER_IFACE, "GetUnit", &bus_error, &reply,
-                               "s", name);
+    int r = get_unit(manager, name, &bus_error, &reply);
     ArgCgroupResult result = ARG_CGROUP_OK;
     if (r < 0) {
         result = bus_result(error, r, &bus_error);
@@ -770,7 +825,7 @@ static int append_weight(sd_bus_message *message, uint64_t weight)
 }
 
 static ArgCgroupResult create_slice(ArgCgroupManager *manager, const char *name,
-                                    uint64_t weight, ArgCgroupError *error)
+                                    uint64_t weight, bool *pending, ArgCgroupError *error)
 {
     char description[256];
     if (arg_cgroup_description(manager, name, description, sizeof description) !=
@@ -803,6 +858,8 @@ static ArgCgroupResult create_slice(ArgCgroupManager *manager, const char *name,
     }
     if (r >= 0) {
         r = sd_bus_call(manager->bus, message, 0, &bus_error, &reply);
+        if (r >= 0 || !mutation_rejected(&bus_error))
+            *pending = true;
     }
     ArgCgroupResult result;
     if (r < 0) {
@@ -817,6 +874,12 @@ static ArgCgroupResult create_slice(ArgCgroupManager *manager, const char *name,
     sd_bus_message_unref(message);
     sd_bus_error_free(&bus_error);
     return result;
+}
+
+bool arg_cgroup_slice_start_pending(const ArgCgroupManager *manager)
+{
+    return manager->slice_start_pending[0] || manager->slice_start_pending[1] ||
+           manager->slice_start_pending[2];
 }
 
 ArgCgroupResult arg_cgroup_ensure_slices(ArgCgroupManager *manager,
@@ -842,7 +905,8 @@ ArgCgroupResult arg_cgroup_ensure_slices(ArgCgroupManager *manager,
         ArgCgroupUnit unit;
         result = arg_cgroup_observe(manager, names[i], &unit, error);
         if (result == ARG_CGROUP_MISSING) {
-            result = create_slice(manager, names[i], values[i], error);
+            result = create_slice(manager, names[i], values[i],
+                                  &manager->slice_start_pending[i], error);
             if (result != ARG_CGROUP_OK) {
                 return result;
             }
@@ -861,6 +925,7 @@ ArgCgroupResult arg_cgroup_ensure_slices(ArgCgroupManager *manager,
         if (!unit.owned || unit.delegate) {
             return report(error, ARG_CGROUP_NOT_OWNED, EPERM, "Slice ownership");
         }
+        manager->slice_start_pending[i] = false;
         uint64_t observed_weight;
         result = arg_cgroup_read_weight(manager->root_fd, unit.control_group,
                                         &observed_weight);
@@ -1064,6 +1129,78 @@ ArgCgroupResult arg_cgroup_set_weight(ArgCgroupManager *manager,
     return arg_cgroup_set_weight_tracked(manager, expected, weight, &sent, error);
 }
 
+static ArgCgroupResult attach_identity(ArgCgroupManager *manager,
+    const ArgCgroupUnit *expected, bool owned, ArgCgroupError *error)
+{
+    if (!expected || !memchr(expected->name, 0, sizeof expected->name) ||
+        !memchr(expected->control_group, 0, sizeof expected->control_group))
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Attach Unit snapshot");
+    ArgCgroupUnit current;
+    ArgCgroupResult result = arg_cgroup_observe(manager, expected->name, &current, error);
+    if (result != ARG_CGROUP_OK) return result;
+    if (strcmp(current.active_state, "active") || !current.transient || current.delegate ||
+        expected->delegate || !expected->transient ||
+        (owned && (!expected->owned || !current.owned)) ||
+        strcmp(expected->control_group, current.control_group) ||
+        memcmp(expected->invocation_id, current.invocation_id, 16) ||
+        expected->device != current.device || expected->inode != current.inode)
+        return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Attach Unit identity changed");
+    return ARG_CGROUP_OK;
+}
+
+ArgCgroupResult arg_cgroup_attach_one(ArgCgroupManager *manager,
+    const ArgCgroupUnit *destination, const ArgCgroupUnit *source, pid_t pid,
+    bool (*guard)(void *), void *context, bool *may_have_sent, ArgCgroupError *error)
+{
+    if (may_have_sent) *may_have_sent = false;
+    if (!error) return ARG_CGROUP_INVALID;
+    if (!manager || !destination || !source || !guard || !may_have_sent || pid <= 0 ||
+        !memchr(destination->name, 0, sizeof destination->name) ||
+        !unit_interface(destination->name) ||
+        strcmp(unit_interface(destination->name), "org.freedesktop.systemd1.Scope"))
+        return report(error, ARG_CGROUP_INVALID, EINVAL, "Attach destination/PID/guard");
+    ArgCgroupResult result = controller_outside(manager, error);
+    if (result == ARG_CGROUP_OK) result = attach_identity(manager, destination, true, error);
+    if (result == ARG_CGROUP_OK) result = attach_identity(manager, source, false, error);
+    if (result != ARG_CGROUP_OK) return result;
+    /* systemd 255 AttachProcessesToUnit requires Delegate=yes, while ARG's
+     * owned scopes deliberately remain non-delegated. Use the cgroup-v2
+     * migration interface with EXISTING ordinary-user permissions. Never
+     * chmod/chown, change delegation, or retry through elevated privileges.
+     * The directory/file descriptors pin the observed kernel destination. */
+    FILE *directory = NULL;
+    result = open_file(manager->root_fd, destination->control_group, ".", &directory);
+    if (result != ARG_CGROUP_OK) return report(error, result, errno, "Attach directory");
+    struct stat pinned;
+    if (fstat(fileno(directory), &pinned) < 0 || pinned.st_dev != destination->device ||
+        pinned.st_ino != destination->inode) {
+        fclose(directory);
+        return report(error, ARG_CGROUP_NOT_OWNED, ESTALE, "Attach directory identity changed");
+    }
+    int fd = open_at(fileno(directory), "cgroup.procs", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        int saved = errno;
+        fclose(directory);
+        return report(error, io_result(saved), saved, "Attach cgroup.procs access");
+    }
+    if (!guard(context)) {
+        close(fd); fclose(directory);
+        return report(error, ARG_CGROUP_RETRY, ESTALE, "Attach tracker/PID guard failed");
+    }
+    char command[32];
+    int length = snprintf(command, sizeof command, "%ld\n", (long)pid);
+    *may_have_sent = true;
+    ssize_t written = write(fd, command, (size_t)length);
+    int saved = errno;
+    close(fd); fclose(directory);
+    /* Never write the remainder of a partial PID or blindly repeat EINTR.
+     * A failed/uncertain write must be resolved by observing membership. */
+    result = written < 0 ? report(error, io_result(saved), saved, "Attach cgroup.procs write") :
+        written != length ? report(error, ARG_CGROUP_IO, EIO, "Partial cgroup.procs write") :
+        report(error, ARG_CGROUP_OK, 0, "PID migration written; membership verification required");
+    return result;
+}
+
 ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
     const ArgCgroupUnit *expected, uint64_t weight, bool *may_have_sent,
     ArgCgroupError *error)
@@ -1100,6 +1237,8 @@ ArgCgroupResult arg_cgroup_set_weight_tracked(ArgCgroupManager *manager,
     if (r >= 0) {
         *may_have_sent = true;
         r = sd_bus_call(manager->bus, message, 0, &bus_error, NULL);
+        if (r < 0 && mutation_rejected(&bus_error))
+            *may_have_sent = false;
     }
     result = r < 0 ? bus_result(error, r, &bus_error) :
         report(error, ARG_CGROUP_OK, 0, "Weight request accepted; applied value unknown");

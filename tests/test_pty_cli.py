@@ -50,11 +50,11 @@ class CliTest(unittest.TestCase):
             os.close(slave)
             os.close(master)
 
-    def test_unimplemented_interactive_mode(self):
+    def test_interactive_mode_requires_terminal_output(self):
         result = self.run_on_pty()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
-        self.assertIn(b"not implemented", result.stderr)
+        self.assertIn(b"requires a terminal", result.stderr)
 
     def test_invalid_option(self):
         result = self.run_on_pty("--invalid")
