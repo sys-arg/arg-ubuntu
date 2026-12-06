@@ -377,7 +377,8 @@ static bool ready_program(const RegistryProgram *program)
            program->runtime == ARG_CHECK_PASSED;
 }
 
-static void process_error(char *detail, size_t size, const ArgProcessInfo *info)
+static void process_error(char *detail, size_t size, ArgResult result, unsigned launch_stage,
+                          int system_errno, const ArgCgroupError *error)
 {
     static const char *const stages[] = {
         [ARG_LAUNCH_NONE] = "status", [ARG_LAUNCH_REGISTRY] = "Registry",
@@ -387,17 +388,17 @@ static void process_error(char *detail, size_t size, const ArgProcessInfo *info)
         [ARG_LAUNCH_SCOPE] = "scope", [ARG_LAUNCH_IDENTITY] = "process identity",
         [ARG_LAUNCH_CHILD] = "direct child",
     };
-    const char *stage = (unsigned)info->stage < sizeof stages / sizeof *stages ?
-                        stages[info->stage] : "status";
-    const char *message = info->cgroup_error.result != ARG_CGROUP_OK ?
-                          info->cgroup_error.message : "";
-    int system_errno = info->system_errno ? info->system_errno : info->cgroup_error.system_errno;
+    const char *stage = launch_stage < sizeof stages / sizeof *stages ?
+                        stages[launch_stage] : "status";
+    const char *message = error && error->result != ARG_CGROUP_OK ? error->message : "";
+    if (!system_errno && error)
+        system_errno = error->system_errno;
     if (system_errno)
         snprintf(detail, size, "Process %s (result %d, errno %d)%s%s", stage,
-                 info->result, system_errno, *message ? ": " : "", message);
+                 result, system_errno, *message ? ": " : "", message);
     else
         snprintf(detail, size, "Process %s (result %d)%s%s", stage,
-                 info->result, *message ? ": " : "", message);
+                 result, *message ? ": " : "", message);
 }
 
 static void free_process_snapshot(ProcessSnapshot *snapshot)
@@ -480,28 +481,36 @@ static ArgResult read_launch(const void *context, size_t index, ArgLifecycleObse
     return arg_lifecycle_process_read(((const Programs *)context)->process, index, out);
 }
 
-static void lifecycle_error(char *detail, size_t size, const ArgLifecycleInfo *info)
+static void lifecycle_error(char *detail, size_t size, ArgResult result,
+                            ArgLifecycleStage observation_stage, int system_errno,
+                            const ArgCgroupError *error)
 {
     static const char *const stages[] = {
         [ARG_LIFECYCLE_NONE] = "status", [ARG_LIFECYCLE_TRACKER] = "tracker",
         [ARG_LIFECYCLE_PID] = "PID", [ARG_LIFECYCLE_SCOPE] = "scope",
         [ARG_LIFECYCLE_STOP] = "Stop", [ARG_LIFECYCLE_CLEANUP] = "cleanup",
     };
-    const char *stage = (unsigned)info->stage < sizeof stages / sizeof *stages ?
-                        stages[info->stage] : "status";
-    const ArgCgroupError *error = &info->error;
-    int number = info->system_errno ? info->system_errno : error->system_errno;
-    snprintf(detail, size, "Lifecycle %s (result %d, errno %d)%s%s", stage, info->result,
+    const char *stage = (unsigned)observation_stage < sizeof stages / sizeof *stages ?
+                        stages[observation_stage] : "status";
+    int number = system_errno ? system_errno : error->system_errno;
+    snprintf(detail, size, "Lifecycle %s (result %d, errno %d)%s%s", stage, result,
              number, error->message[0] ? ": " : "", error->message);
 }
 
-static bool confirmed_end(const ArgLifecycleInfo *life, const ArgProcessInfo *process)
+static void launch_failure(ProcessText *text, const ArgProcessInfo *process,
+                           const ArgLifecycleInfo *life)
 {
-    /* Require both owners to agree while #53's termination proof is under
-     * review. #17 retains the child and the original main's exit evidence. */
-    return life->termination_confirmed && process->child_reaped && !process->scope_escaped &&
-           !process->owned_and_populated &&
-           (process->state == ARG_INSTANCE_EXITED || process->state == ARG_INSTANCE_FAILED);
+    /* Lifecycle preserves the first launch failure across later observations.
+     * A fresh Process failure can be visible before the first Lifecycle poll. */
+    if (life && life->launch_result != ARG_OK) {
+        text->launch_result = life->launch_result;
+        process_error(text->launch_detail, sizeof text->launch_detail,
+                      life->launch_result, life->launch_stage, life->launch_errno, NULL);
+    } else if (process->state == ARG_INSTANCE_FAILED) {
+        text->launch_result = process->result == ARG_OK ? ARG_UNAVAILABLE : process->result;
+        process_error(text->launch_detail, sizeof text->launch_detail,
+                      text->launch_result, process->stage, process->system_errno, NULL);
+    }
 }
 
 static void observe_process(const Programs *programs, const ProcessRecord *record,
@@ -516,27 +525,26 @@ static void observe_process(const Programs *programs, const ProcessRecord *recor
         strncmp(process.program, program->id, sizeof process.program) != 0 ||
         process.registry_generation != record->registry_generation))
         status = ARG_FAILED;
-    bool launch_failed = status == ARG_OK && process.state == ARG_INSTANCE_FAILED;
-    if (launch_failed) {
-        text->launch_result = process.result == ARG_OK ? ARG_UNAVAILABLE : process.result;
-        process_error(text->launch_detail, sizeof text->launch_detail, &process);
-    }
     if (status != ARG_OK) {
         view->error.result = status;
         snprintf(text->detail, sizeof text->detail, "Cannot read Process Manager state (result %d)", status);
     } else if (arg_lifecycle_find(programs->life, record->id, &life) != ARG_OK) {
         /* An accepted launch may be visible before its first lifecycle poll. */
+        launch_failure(text, &process, NULL);
         view->state = process.state == ARG_INSTANCE_STARTING ? ARG_INSTANCE_STARTING : ARG_INSTANCE_UNKNOWN;
         view->error.result = process.result == ARG_OK ? ARG_UNAVAILABLE : process.result;
-        if (launch_failed)
+        if (text->launch_result != ARG_OK)
             snprintf(text->detail, sizeof text->detail, "%s", text->launch_detail);
         else if (view->state != ARG_INSTANCE_STARTING)
             snprintf(text->detail, sizeof text->detail, "Lifecycle observation unavailable (result %d)",
                      view->error.result);
     } else {
+        launch_failure(text, &process, &life);
         text->observed = true;
         text->escaped = process.scope_escaped;
-        view->termination_confirmed = confirmed_end(&life, &process);
+        /* The adapter supplies Process Manager's explicit lifetime evidence.
+         * Lifecycle validates it with the original Unit, scope and profile. */
+        view->termination_confirmed = life.termination_confirmed;
         view->stop_available = life.stop_available && !life.stop_pending &&
                                !life.termination_confirmed && !text->escaped;
         view->main_pid_confirmed = life.main_pid_confirmed && process.main_pid_confirmed &&
@@ -548,38 +556,43 @@ static void observe_process(const Programs *programs, const ProcessRecord *recor
         view->main_pid = view->main_pid_confirmed ? life.main_pid : 0;
         view->state = life.state;
         view->error.result = life.result;
-        if (text->escaped) {
+        if (text->escaped && !view->termination_confirmed) {
             view->state = ARG_INSTANCE_UNKNOWN;
             view->error.result = process.result == ARG_OK ? ARG_UNAVAILABLE : process.result;
             char detail[192];
-            process_error(detail, sizeof detail, &process);
+            process_error(detail, sizeof detail, process.result, process.stage,
+                          process.system_errno, &process.cgroup_error);
             snprintf(text->detail, sizeof text->detail, "Program left its ARG scope. %.160s%s%.180s",
                      detail, record->app_error[0] ? ". " : "", record->app_error);
-        } else if ((life.state == ARG_INSTANCE_EXITED || life.termination_confirmed) &&
-                   !view->termination_confirmed) {
+        } else if (life.state == ARG_INSTANCE_EXITED && !view->termination_confirmed) {
             view->state = ARG_INSTANCE_UNKNOWN;
             view->error.result = life.result == ARG_OK ? ARG_UNAVAILABLE : life.result;
             if (life.result != ARG_OK)
-                lifecycle_error(text->detail, sizeof text->detail, &life);
+                lifecycle_error(text->detail, sizeof text->detail, life.result, life.stage,
+                                life.system_errno, &life.error);
             else
                 snprintf(text->detail, sizeof text->detail, "Program termination is unconfirmed");
         } else if (life.state == ARG_INSTANCE_RUNNING &&
                    (!view->main_pid_confirmed || !life.owned_and_populated || life.result != ARG_OK)) {
             view->state = ARG_INSTANCE_UNKNOWN;
             if (life.result != ARG_OK && life.stage != ARG_LIFECYCLE_NONE)
-                lifecycle_error(text->detail, sizeof text->detail, &life);
+                lifecycle_error(text->detail, sizeof text->detail, life.result, life.stage,
+                                life.system_errno, &life.error);
             else {
                 view->error.result = ARG_UNAVAILABLE;
                 snprintf(text->detail, sizeof text->detail, "Cannot confirm Running in the ARG scope");
             }
-        } else if (launch_failed && life.stage == ARG_LIFECYCLE_NONE &&
-                   !(view->termination_confirmed && life.state == ARG_INSTANCE_EXITED)) {
+        } else if (text->launch_result != ARG_OK &&
+                   (life.state == ARG_INSTANCE_FAILED || life.stage == ARG_LIFECYCLE_NONE) &&
+                   life.state != ARG_INSTANCE_EXITED) {
             view->error.result = text->launch_result;
             snprintf(text->detail, sizeof text->detail, "%s", text->launch_detail);
         } else if (life.result != ARG_OK && life.stage != ARG_LIFECYCLE_NONE) {
-            lifecycle_error(text->detail, sizeof text->detail, &life);
+            lifecycle_error(text->detail, sizeof text->detail, life.result, life.stage,
+                            life.system_errno, &life.error);
         } else if (process.result != ARG_OK && !view->termination_confirmed) {
-            process_error(text->detail, sizeof text->detail, &process);
+            process_error(text->detail, sizeof text->detail, process.result, process.stage,
+                          process.system_errno, &process.cgroup_error);
         }
         *poll_needed |= !view->termination_confirmed || !life.cleanup_complete;
     }
@@ -707,7 +720,8 @@ static void run_program(Programs *programs, ArgResourceController *resource,
             error.cgroup_error.result == ARG_CGROUP_OK)
             error.cgroup_error = done->policy.preparation_error;
         error.result = done->run_status;
-        process_error(done->detail, sizeof done->detail, &error);
+        process_error(done->detail, sizeof done->detail, error.result, error.stage,
+                      error.system_errno, &error.cgroup_error);
         free(record);
         return;
     }
@@ -750,20 +764,20 @@ static void finish_stop(Programs *programs, StopOutcome *out)
 {
     ArgLifecycleInfo life;
     if (arg_lifecycle_find(programs->life, programs->stop_target, &life) != ARG_OK ||
-        life.stop_pending)
+        life.stop_pending || (life.stop.requested && life.stop.result == ARG_BUSY))
         return;
 
+    const ArgLifecycleStopResult *stop = &life.stop;
     *out = (StopOutcome){.id = programs->stop_id, .state = ARG_REQUEST_FAILED};
-    ArgProcessInfo process;
-    if (arg_process_find(programs->process, programs->stop_target, &process) == ARG_OK &&
-        confirmed_end(&life, &process) && life.cleanup_complete) {
+    if (stop->requested && stop->result != ARG_OK) {
+        out->result = stop->result;
+        lifecycle_error(out->detail, sizeof out->detail, stop->result, stop->stage,
+                        stop->system_errno, &stop->error);
+    } else if (stop->requested && life.termination_confirmed && life.cleanup_complete) {
         out->state = ARG_REQUEST_SUCCEEDED;
     } else {
-        out->result = life.result == ARG_OK ? ARG_UNAVAILABLE : life.result;
-        if (life.result != ARG_OK)
-            lifecycle_error(out->detail, sizeof out->detail, &life);
-        else
-            snprintf(out->detail, sizeof out->detail, "Stop termination or cleanup is unconfirmed");
+        out->result = ARG_UNAVAILABLE;
+        snprintf(out->detail, sizeof out->detail, "Stop termination or cleanup is unconfirmed");
     }
     programs->stop_id = 0;
 }
@@ -772,37 +786,24 @@ static void request_stop(Programs *programs, Work work, Completion *done)
 {
     StopOutcome *out = &done->stop;
     ArgResult status = arg_lifecycle_stop(programs->life, work.instance);
-    ArgLifecycleInfo info;
-    bool observed = arg_lifecycle_find(programs->life, work.instance, &info) == ARG_OK;
     *out = (StopOutcome){.id = work.request_id, .state = ARG_REQUEST_FAILED, .result = status};
-    /* #53 can return a snapshot error after sending StopUnit. Retain the
-     * request ID whenever the instance says the operation is still pending. */
-    if (status == ARG_OK || (observed && info.stop_pending)) {
+    /* Once accepted, Lifecycle returns OK even if its Monitor copy fails. */
+    if (status == ARG_OK) {
         programs->stop_target = work.instance;
         programs->stop_id = work.request_id;
         out->state = ARG_REQUEST_PENDING;
-        out->sent = observed && info.stop_accepted;
-        if (status != ARG_OK)
-            snprintf(out->detail, sizeof out->detail, "Stop observation returned result %d after dispatch", status);
-        else if (observed && !out->sent)
-            lifecycle_error(out->detail, sizeof out->detail, &info);
-    } else if (observed && info.result != ARG_OK) {
-        lifecycle_error(out->detail, sizeof out->detail, &info);
+        ArgLifecycleInfo info;
+        if (arg_lifecycle_find(programs->life, work.instance, &info) == ARG_OK) {
+            out->sent = info.stop_accepted;
+            if (!out->sent && info.stop.requested)
+                lifecycle_error(out->detail, sizeof out->detail, info.stop.result,
+                                info.stop.stage, info.stop.system_errno, &info.stop.error);
+        }
     } else {
         snprintf(out->detail, sizeof out->detail, "Lifecycle Stop request failed (result %d)", status);
     }
     snapshot_processes(programs, done);
     done->poll_needed |= programs->stop_id != 0;
-}
-
-static bool any_stop_pending(const Programs *programs)
-{
-    for (const ProcessRecord *record = programs->records; record; record = record->next) {
-        ArgLifecycleInfo life;
-        if (arg_lifecycle_find(programs->life, record->id, &life) == ARG_OK && life.stop_pending)
-            return true;
-    }
-    return false;
 }
 
 static void verify_exit(Programs *programs, Completion *done)
@@ -838,16 +839,14 @@ static void verify_exit(Programs *programs, Completion *done)
 static void finish_exit(Programs *programs, Completion *done)
 {
     ArgLifecycleStopAll all = arg_lifecycle_stop_all_status(programs->life);
-    if (all.pending || any_stop_pending(programs))
+    if (all.pending)
         return;
     done->exit = (StopOutcome){.id = programs->exit_id, .state = ARG_REQUEST_FAILED};
     if (all.result == ARG_OK && all.all_programs_stopped) {
         for (const ProcessRecord *record = programs->records; record; record = record->next) {
             ArgLifecycleInfo life;
-            ArgProcessInfo process;
             if (arg_lifecycle_find(programs->life, record->id, &life) != ARG_OK ||
-                arg_process_find(programs->process, record->id, &process) != ARG_OK ||
-                !confirmed_end(&life, &process) || !life.cleanup_complete) {
+                !life.termination_confirmed || !life.cleanup_complete) {
                 done->exit.result = ARG_UNAVAILABLE;
                 snprintf(done->exit.detail, sizeof done->exit.detail,
                          "Stop All: %s termination or cleanup is unconfirmed", program_catalog[record->program].id);
@@ -881,28 +880,25 @@ static void request_exit(Programs *programs, Work work, Completion *done)
 
     ArgResult status = arg_lifecycle_stop_all(programs->life);
     snapshot_processes(programs, done);
-    if (status != ARG_OK && !any_stop_pending(programs)) {
+    if (status != ARG_OK) {
         out->result = status;
         snprintf(out->detail, sizeof out->detail, "Lifecycle Stop All request failed (result %d)", status);
         return; /* The latest batch status may still belong to an older request. */
     }
     programs->exit_id = work.request_id;
     out->state = ARG_REQUEST_PENDING;
-    if (status == ARG_OK)
-        finish_exit(programs, done);
-    else
-        snprintf(out->detail, sizeof out->detail, "Stop All observation returned result %d after dispatch", status);
+    finish_exit(programs, done);
     done->poll_needed |= programs->exit_id != 0;
 }
 
 static void poll_programs(Programs *programs, Completion *done)
 {
-    ArgResult status = arg_lifecycle_poll(programs->life);
+    arg_lifecycle_poll(programs->life);
     done->process_at = monotonic_now();
     snapshot_processes(programs, done);
     if (programs->stop_id)
         finish_stop(programs, &done->stop);
-    if (programs->exit_id && status != ARG_FAILED)
+    if (programs->exit_id)
         finish_exit(programs, done);
     done->poll_needed |= programs->stop_id || programs->exit_id;
 }
@@ -1343,7 +1339,8 @@ static bool publish_processes(ArgController *controller, Completion *done)
             log_message(controller, ARG_LOG_WARNING, allocation_failed ? snapshot_allocation_error :
                         "Lifecycle Monitor snapshot unavailable");
         clear_monitor_metrics(controller);
-    } else
+    }
+    if (!allocation_failed)
         update_monitor_view(controller, previous, next);
     controller->poll_needed = done->poll_needed;
     controller->process_snapshot_failed = done->observation_status != ARG_OK;

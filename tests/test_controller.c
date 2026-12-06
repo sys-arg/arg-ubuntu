@@ -32,7 +32,9 @@ struct ArgRegistry {
 struct ArgRegistryScan { bool collected; ArgResult result; };
 
 typedef enum { NO_GATE, BEFORE_COLLECT, DURING_COLLECT, AFTER_COLLECT } ScanGate;
-typedef enum { STARTING, RUNNING, LOST_PID, FOREIGN_SCOPE, ESCAPED, EXITED, FAILED } ProcessObservation;
+typedef enum {
+    STARTING, RUNNING, LOST_PID, FOREIGN_SCOPE, ESCAPED, EXITED, FAILED, FAST_EXIT, GATE_FAILURE
+} ProcessObservation;
 
 static const char *const scope_paths[] = {"/first.scope", "/second.scope", "/third.scope"};
 enum { PROCESS_COUNT = sizeof scope_paths / sizeof *scope_paths, FIRST_INSTANCE = 51 };
@@ -72,8 +74,9 @@ static atomic_int observations[PROCESS_COUNT];
 static ArgResult launch_result;
 static unsigned launches, busy_destroys;
 static atomic_uint repairs;
-static atomic_bool repair_app, dispatch_error, premature_exit;
-static atomic_uint rejected_stop, lifecycle_scope_error;
+static atomic_bool repair_app, fail_dispatch_snapshot, fail_poll_snapshot, premature_exit;
+static atomic_bool fail_batch_completion_snapshot;
+static atomic_uint expired_stop, lifecycle_scope_error;
 static bool verify_exit_cleanup;
 static uint64_t launch_generation;
 static ArgProcessManager process_manager;
@@ -568,12 +571,13 @@ ArgResult arg_process_find(const ArgProcessManager *process, ArgInstanceId id, A
 static void observe_fixture(ArgProcessInfo *info, size_t index)
 {
     ProcessObservation observation = atomic_load(&observations[index]);
+    bool early = observation == FAST_EXIT || observation == GATE_FAILURE;
     info->state = ARG_INSTANCE_UNKNOWN;
     info->result = ARG_FAILED;
     info->stage = ARG_LAUNCH_SCOPE;
     info->system_errno = EIO;
     info->scope_escaped = observation == ESCAPED;
-    info->scope_confirmed = observation != STARTING && observation != EXITED;
+    info->scope_confirmed = !early && observation != STARTING && observation != EXITED;
     info->scope.owned = observation != FOREIGN_SCOPE;
     info->owned_and_populated = info->scope_confirmed;
     info->scope_generation = 318 + index;
@@ -581,7 +585,15 @@ static void observe_fixture(ArgProcessInfo *info, size_t index)
     info->main_pid = (pid_t)(634 + index);
     info->main_start_time = 236;
     info->child_pid = info->main_pid;
-    info->child_reaped = observation == EXITED;
+    info->child_start_time = 235;
+    info->child_reaped = observation == EXITED || early;
+    info->invocation_exited = observation == FAST_EXIT;
+    info->payload_not_started = observation == GATE_FAILURE;
+    info->cgroup_error = (ArgCgroupError){0};
+    if (early) {
+        info->main_pid = 0;
+        info->main_start_time = 0;
+    }
     strcpy(info->scope.control_group, observation == FOREIGN_SCOPE ? "/foreign.scope" : scope_paths[index]);
     if (observation == STARTING) {
         info->state = ARG_INSTANCE_STARTING;
@@ -589,14 +601,22 @@ static void observe_fixture(ArgProcessInfo *info, size_t index)
     } else if (observation == RUNNING || observation == ESCAPED) {
         info->state = ARG_INSTANCE_RUNNING;
         info->result = ARG_OK;
-    } else if (observation == EXITED) {
+    } else if (observation == EXITED || observation == FAST_EXIT) {
         info->state = ARG_INSTANCE_EXITED;
         info->result = ARG_OK;
+        info->stage = ARG_LAUNCH_CHILD;
+        info->system_errno = 0;
     } else if (observation == FAILED) {
         info->state = ARG_INSTANCE_FAILED;
         info->result = ARG_FAILED;
         info->stage = ARG_LAUNCH_EXEC;
         info->system_errno = ENOENT;
+        info->cgroup_error = (ArgCgroupError){ARG_CGROUP_IO, EIO, "fixture later scope query"};
+    } else if (observation == GATE_FAILURE) {
+        info->state = ARG_INSTANCE_FAILED;
+        info->result = ARG_FAILED;
+        info->stage = ARG_LAUNCH_IDENTITY;
+        info->system_errno = EACCES;
     }
     if (info->scope_escaped) {
         info->escaped_pid = info->main_pid;
@@ -651,6 +671,7 @@ struct ArgLifecycleManager {
     bool pending[PROCESS_COUNT];
     bool batch[PROCESS_COUNT];
     bool active_batch;
+    bool scopes_unavailable;
     ArgLifecycleStopAll all;
 };
 static ArgLifecycleManager lifecycle;
@@ -725,7 +746,8 @@ static void publish_lifecycle(ArgLifecycleManager *life)
         if (!life->batch[i])
             continue;
         ++all.targets;
-        if (life->entries[i].cleanup_complete)
+        if (life->entries[i].cleanup_complete &&
+            (!life->entries[i].stop.requested || life->entries[i].stop.result == ARG_OK))
             ++all.completed;
         else if (life->pending[i])
             all.pending = true;
@@ -747,14 +769,36 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *life)
     for (size_t i = 0; i < life->count; ++i) {
         ArgLifecycleObservation data;
         ArgLifecycleInfo *info = &life->entries[i];
-        ArgProcessInfo *process = &process_manager.instances[i];
+        const ArgProcessInfo *process = &process_manager.instances[i];
+        ArgLifecycleInfo previous = *info;
         if (life->source.read(life->source.context, i, &data) != ARG_OK) {
-            *info = (ArgLifecycleInfo){.id = process->id, .group = process->group, .result = ARG_UNAVAILABLE};
+            info->id = process->id;
+            info->group = process->group;
+            info->state = ARG_INSTANCE_UNKNOWN;
+            info->result = ARG_UNAVAILABLE;
+            info->main_pid_confirmed = info->stop_available = info->owned_and_populated = false;
             continue;
         }
-        bool ended = data.state == ARG_INSTANCE_EXITED;
-        if (ended || atomic_load(&rejected_stop) == data.id.words[1])
+        assert(data.invocation_exited == process->invocation_exited);
+        assert(data.payload_not_started == process->payload_not_started);
+        bool ended = data.child_reaped &&
+                     (data.main_exited || data.invocation_exited || data.payload_not_started);
+        if (life->pending[i] && atomic_load(&expired_stop) == data.id.words[1]) {
+            previous.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_FAILED,
+                .stage = ARG_LIFECYCLE_STOP, .system_errno = ETIMEDOUT,
+                .error = {ARG_CGROUP_RETRY, EIO, "fixture Stop deadline expired"}};
             life->pending[i] = false;
+        }
+        if (life->pending[i] && ended) {
+            previous.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_OK};
+            life->pending[i] = false;
+        }
+        if (data.state == ARG_INSTANCE_FAILED && previous.launch_result == ARG_OK &&
+            !previous.stop_accepted) {
+            previous.launch_result = data.result;
+            previous.launch_stage = data.launch_stage;
+            previous.launch_errno = data.system_errno;
+        }
         bool stopping = life->pending[i];
         *info = (ArgLifecycleInfo){.id = data.id, .group = data.group,
             .state = stopping ? ARG_INSTANCE_STOPPING : data.state,
@@ -762,7 +806,9 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *life)
             .main_pid = data.main_pid, .main_start_time = data.main_start_time,
             .main_pid_confirmed = data.main_pid_confirmed && !data.scope_escaped,
             .stop_available = data.state == ARG_INSTANCE_RUNNING && !data.scope_escaped && !stopping,
-            .stop_pending = stopping, .stop_accepted = stopping,
+            .stop_pending = stopping, .stop_accepted = previous.stop_accepted, .stop = previous.stop,
+            .launch_result = previous.launch_result, .launch_stage = previous.launch_stage,
+            .launch_errno = previous.launch_errno,
             .termination_confirmed = ended, .cleanup_complete = ended,
             .owned_and_populated = data.scope.owned && data.scope_confirmed,
             .scope = data.scope, .scope_generation = data.scope_generation};
@@ -776,15 +822,12 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *life)
             info->stage = ARG_LIFECYCLE_SCOPE;
             info->system_errno = EIO;
         }
-        if (!stopping && atomic_load(&rejected_stop) == data.id.words[1]) {
-            info->result = ARG_FAILED;
-            info->stage = ARG_LIFECYCLE_STOP;
-            info->system_errno = EIO;
-            info->error = (ArgCgroupError){ARG_CGROUP_IO, EIO, "fixture Stop failure"};
-        }
     }
+    bool batching = life->active_batch;
     publish_lifecycle(life);
-    return ARG_OK;
+    life->scopes_unavailable = atomic_exchange(&fail_poll_snapshot, false) ||
+        (batching && !life->active_batch && atomic_exchange(&fail_batch_completion_snapshot, false));
+    return life->scopes_unavailable ? ARG_FAILED : ARG_OK;
 }
 
 ArgResult arg_lifecycle_find(const ArgLifecycleManager *life, ArgInstanceId id, ArgLifecycleInfo *out)
@@ -800,40 +843,49 @@ ArgResult arg_lifecycle_find(const ArgLifecycleManager *life, ArgInstanceId id, 
 ArgResult arg_lifecycle_scopes(const ArgLifecycleManager *life, ArgScopeSnapshot *out)
 {
     assert_owner();
-    if (!life)
+    if (!life || life->scopes_unavailable) {
+        *out = (ArgScopeSnapshot){0};
         return ARG_UNAVAILABLE;
+    }
     *out = (ArgScopeSnapshot){life->scopes, life->scope_count};
     return ARG_OK;
 }
 
-ArgResult arg_lifecycle_stop(ArgLifecycleManager *life, ArgInstanceId id)
+static void begin_stop(ArgLifecycleManager *life, size_t index)
 {
-    arg_lifecycle_poll(life);
-    size_t index = id.words[1] - FIRST_INSTANCE;
-    assert(index < life->count && life->entries[index].stop_available);
     life->pending[index] = true;
     life->entries[index].stop_pending = life->entries[index].stop_accepted = true;
+    life->entries[index].stop = (ArgLifecycleStopResult){
+        .requested = true, .result = ARG_BUSY, .stage = ARG_LIFECYCLE_STOP};
     life->entries[index].stop_available = false;
     life->entries[index].state = ARG_INSTANCE_STOPPING;
+}
+
+ArgResult arg_lifecycle_stop(ArgLifecycleManager *life, ArgInstanceId id)
+{
+    if (arg_lifecycle_poll(life) == ARG_FAILED)
+        return ARG_FAILED;
+    size_t index = id.words[1] - FIRST_INSTANCE;
+    assert(index < life->count && life->entries[index].stop_available);
+    begin_stop(life, index);
     publish_lifecycle(life);
-    return atomic_exchange(&dispatch_error, false) ? ARG_FAILED : ARG_OK;
+    life->scopes_unavailable = atomic_exchange(&fail_dispatch_snapshot, false);
+    return ARG_OK;
 }
 
 ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *life)
 {
-    arg_lifecycle_poll(life);
+    if (arg_lifecycle_poll(life) == ARG_FAILED)
+        return ARG_FAILED;
     life->active_batch = true;
     for (size_t i = 0; i < life->count; ++i) {
         life->batch[i] = !life->entries[i].cleanup_complete;
-        life->pending[i] = life->batch[i] && life->entries[i].stop_available;
-        if (life->pending[i]) {
-            life->entries[i].stop_pending = life->entries[i].stop_accepted = true;
-            life->entries[i].stop_available = false;
-            life->entries[i].state = ARG_INSTANCE_STOPPING;
-        }
+        if (life->batch[i] && life->entries[i].stop_available)
+            begin_stop(life, i);
     }
     publish_lifecycle(life);
-    return atomic_exchange(&dispatch_error, false) ? ARG_FAILED : ARG_OK;
+    life->scopes_unavailable = atomic_exchange(&fail_dispatch_snapshot, false);
+    return ARG_OK;
 }
 
 ArgLifecycleStopAll arg_lifecycle_stop_all_status(const ArgLifecycleManager *life)
@@ -1273,9 +1325,17 @@ static void test_run_completion(ArgActivityLog *log, ProcessObservation outcome)
     } else {
         view = await_run(&tui);
         const char *detail = outcome == FAILED ? "Process exec" :
+                             outcome == GATE_FAILURE ? "Process process identity" :
                              "did not reach verified Running";
         assert(strstr(view->run_request.error.detail, detail));
-        if (outcome == EXITED) {
+        if (outcome == FAST_EXIT || outcome == GATE_FAILURE) {
+            assert(!view->instances[0].main_pid && !view->instances[0].main_pid_confirmed);
+            ArgControllerRequest exit = {.kind = ARG_CTL_EXIT, .data.exit = ARG_EXIT_STOP_ALL};
+            ArgRequestId exit_id;
+            assert(tui.submit(tui.context, &exit, &exit_id) == ARG_OK);
+            view = await_stop_or_exit(&tui, true);
+            assert(view->exit.request.id == exit_id && view->exit.may_close_tui);
+        } else if (outcome == EXITED) {
             unsigned before = polls;
             ++clock_offset;
             advance(&tui);
@@ -1283,7 +1343,8 @@ static void test_run_completion(ArgActivityLog *log, ProcessObservation outcome)
         }
     }
     assert(view->run_request.id == id && view->run_request.state == ARG_REQUEST_FAILED);
-    assert(view->instances[0].termination_confirmed == (outcome == EXITED));
+    assert(view->instances[0].termination_confirmed ==
+           (outcome == EXITED || outcome == FAST_EXIT || outcome == GATE_FAILURE));
     assert(view->instances[0].stop_available == (outcome == LOST_PID));
     arg_controller_destroy(controller);
     fixture_run = false;
@@ -1450,10 +1511,10 @@ static void test_run_observations(ArgActivityLog *log)
     assert(!memcmp(&view->instances[0].id, &app_id, sizeof app_id));
     assert(view->stop_request.id == stop_id && view->stop_request.state == ARG_REQUEST_PENDING);
     assert(view->instances[1].state == ARG_INSTANCE_RUNNING && view->agent_metrics.monitored == 1);
-    rejected_stop = app_id.words[1];
+    expired_stop = app_id.words[1];
     view = await_stop_or_exit(&tui, false);
     assert(view->stop_request.id == stop_id && view->stop_request.state == ARG_REQUEST_FAILED);
-    rejected_stop = 0;
+    expired_stop = 0;
     ++clock_offset;
     view = await_instance(&tui, 0, ARG_INSTANCE_RUNNING);
     while (view->instances[0].error.detail) {
@@ -1704,19 +1765,24 @@ static void test_lifecycle_integration(ArgActivityLog *log)
     ArgControllerRequest run = run_request("codex");
     ArgRequestId id, retry;
 
-    dispatch_error = true;
+    fail_dispatch_snapshot = true;
     assert(tui.submit(tui.context, &stop, &id) == ARG_OK);
     view = await_instance(&tui, 0, ARG_INSTANCE_STOPPING);
     assert(view->stop_request.id == id && view->stop_request.state == ARG_REQUEST_PENDING);
-    assert(strstr(view->stop_request.error.detail, "after dispatch"));
+    assert(!view->stop_request.error.detail);
+    assert(view->agent_metrics.running == 1 && view->app_metrics.running == 1);
+    assert(!view->agent_metrics.monitored && !view->app_metrics.monitored);
+    assert(view->agent_metrics.memory_mib.state == ARG_METRIC_UNAVAILABLE);
     assert(!view->instances[0].termination_confirmed && !view->instances[0].stop_available);
     reject(&tui, stop, ARG_BUSY);
     reject(&tui, exit, ARG_BUSY);
-    rejected_stop = last.words[1];
+    expired_stop = last.words[1];
     view = await_stop_or_exit(&tui, false);
     assert(view->stop_request.id == id && view->stop_request.state == ARG_REQUEST_FAILED);
-    assert(strstr(view->stop_request.error.detail, "fixture Stop failure"));
-    rejected_stop = 0;
+    assert(strstr(view->stop_request.error.detail, "fixture Stop deadline expired"));
+    assert(view->instances[0].state == ARG_INSTANCE_RUNNING && view->instances[0].stop_available);
+    assert(view->instances[0].error.result == ARG_OK && !view->instances[0].error.detail);
+    expired_stop = 0;
     assert(tui.submit(tui.context, &stop, &retry) == ARG_OK && retry == id + 1);
     await_instance(&tui, 0, ARG_INSTANCE_STOPPING);
     observations[2] = EXITED;
@@ -1741,11 +1807,11 @@ static void test_lifecycle_integration(ArgActivityLog *log)
     assert(log_matches(log, "fixture desktop scope") == errors);
     assert(view->instances[2].state == ARG_INSTANCE_RUNNING);
 
-    dispatch_error = true;
+    fail_dispatch_snapshot = true;
     assert(tui.submit(tui.context, &exit, &id) == ARG_OK);
     view = await_instance(&tui, 2, ARG_INSTANCE_STOPPING);
     assert(view->exit.request.id == id && view->exit.request.state == ARG_REQUEST_PENDING);
-    assert(strstr(view->exit.request.error.detail, "after dispatch"));
+    assert(!view->exit.request.error.detail);
     assert(!view->exit.may_close_tui && !view->exit.all_programs_stopped);
     reject(&tui, run, ARG_BUSY);
     reject(&tui, exit, ARG_BUSY);
@@ -1759,12 +1825,22 @@ static void test_lifecycle_integration(ArgActivityLog *log)
     repair_app = true;
     view = await_instance(&tui, 1, ARG_INSTANCE_RUNNING);
     assert(view->instances[1].stop_available && view->instances[1].main_pid_confirmed);
+    fail_poll_snapshot = true;
+    assert(tui.submit(tui.context, &exit, &retry) == ARG_OK && retry == id + 1);
+    view = await_stop_or_exit(&tui, true);
+    assert(view->exit.request.id == retry && view->exit.request.state == ARG_REQUEST_FAILED);
+    assert(strstr(view->exit.request.error.detail, "Lifecycle Stop All request failed"));
+    assert(!view->exit.may_close_tui && view->instances[1].state == ARG_INSTANCE_RUNNING);
+
+    id = retry;
     process_busy_once = true;
+    fail_batch_completion_snapshot = true;
     assert(tui.submit(tui.context, &exit, &retry) == ARG_OK && retry == id + 1);
     await_instance(&tui, 1, ARG_INSTANCE_STOPPING);
     observations[1] = EXITED;
     view = await_stop_or_exit(&tui, true);
     assert(view->exit.request.id == retry && view->exit.request.state == ARG_REQUEST_FAILED);
+    assert(!fail_batch_completion_snapshot);
     assert(strstr(view->exit.request.error.detail, "Process Manager cleanup is incomplete"));
     assert(!view->exit.may_close_tui && !view->exit.all_programs_stopped);
     reject(&tui, run, ARG_BUSY);
@@ -1776,6 +1852,39 @@ static void test_lifecycle_integration(ArgActivityLog *log)
     arg_controller_destroy(controller);
     assert(fcntl(lock_fd, F_GETFD) == -1 && errno == EBADF);
     repair_app = verify_exit_cleanup = fixture_run = chrome_ready = false;
+}
+
+static void test_late_selected_stop(ArgActivityLog *log)
+{
+    verify_exit_cleanup = true;
+    ArgController *controller = start_run_fixture(log);
+    ArgTuiController tui = arg_controller_tui(controller);
+    await_registry(&tui);
+    ArgInstanceId target = launch_running(&tui, "codex", 0);
+    ArgControllerRequest stop = {.kind = ARG_CTL_COMMAND,
+        .data.command = {.type = ARG_COMMAND_STOP, .data.instance = target}};
+    ArgRequestId id;
+    assert(tui.submit(tui.context, &stop, &id) == ARG_OK);
+    await_instance(&tui, 0, ARG_INSTANCE_STOPPING);
+    expired_stop = target.words[1];
+    observations[0] = EXITED;
+    const ArgTuiSnapshot *view = await_stop_or_exit(&tui, false);
+    assert(view->stop_request.id == id && view->stop_request.state == ARG_REQUEST_FAILED);
+    char reason[64];
+    snprintf(reason, sizeof reason, "errno %d", ETIMEDOUT);
+    assert(strstr(view->stop_request.error.detail, reason));
+    assert(view->instances[0].state == ARG_INSTANCE_EXITED && view->instances[0].termination_confirmed);
+    assert(view->instances[0].error.result == ARG_OK && !view->instances[0].stop_available);
+
+    ArgControllerRequest exit = {.kind = ARG_CTL_EXIT, .data.exit = ARG_EXIT_STOP_ALL};
+    ArgRequestId exit_id;
+    assert(tui.submit(tui.context, &exit, &exit_id) == ARG_OK);
+    view = await_stop_or_exit(&tui, true);
+    assert(view->exit.request.id == exit_id && view->exit.may_close_tui);
+    assert(view->stop_request.id == id && view->stop_request.state == ARG_REQUEST_FAILED);
+    arg_controller_destroy(controller);
+    expired_stop = 0;
+    verify_exit_cleanup = fixture_run = false;
 }
 
 static ArgTuiController pty_tui;
@@ -1833,6 +1942,12 @@ int main(int argc, char **argv)
             test_registry_recovery(log);
         else if (!strcmp(argv[1], "snapshot-allocation"))
             test_run_observations(log);
+        else if (!strcmp(argv[1], "lifecycle")) {
+            test_run_completion(log, FAST_EXIT);
+            test_run_completion(log, GATE_FAILURE);
+            test_lifecycle_integration(log);
+            test_late_selected_stop(log);
+        }
         else {
             assert(!strcmp(argv[1], "launch-error"));
             test_launch_error_precedence(log);
@@ -2069,9 +2184,12 @@ int main(int argc, char **argv)
     test_run_completion(log, LOST_PID);
     test_run_completion(log, FAILED);
     test_run_completion(log, EXITED);
+    test_run_completion(log, FAST_EXIT);
+    test_run_completion(log, GATE_FAILURE);
     test_launch_error_precedence(log);
     test_run_observations(log);
     test_lifecycle_integration(log);
+    test_late_selected_stop(log);
 cleanup:
     arg_log_destroy(log);
     sem_destroy(&resume_poll);
