@@ -97,6 +97,25 @@ make -f tests/Makefile tests/.build/verify_program_launch tests/.build/verify_ap
 - 데모 바이너리의 `--ui-test`와 제품 화면 테스트를 별도 PTY에서 실행했다. 104×34와 48×15에서 팔레트, 정렬과 Main·Run·Weight·Custom·Monitor·Stop·Exit·Help·Activity Log를 대조했다. Stop 확인은 데모 소스와 제품 PTY로 비교했다. 데모는 임시 XDG 상태 경로에서 시작했으며 확인 화면에 진입할 관리 인스턴스가 없었다.
 - PTY 기대값은 화면 제목, 위치, 선택 문자와 ANSI 색상에 맞췄다. 요청 ID·진행·실패·완료 검사에 더해 Full/Compact 전환 시 메뉴 위치와 선택 보존을 확인했다. `git diff --check`를 통과했다.
 
+## 최종 독립 리뷰 대응
+
+리뷰 기준은 `aab460e601be3359e6ed03234bce669ea80db6f6`이며 수정은 UI 이식 커밋 `32636e5b589d7fc3faae99d79356ead52cde9e55` 위에 적용했다. 아래 집중 회귀는 수정 전 네 건 모두 실패했고 수정 후 모두 통과했다.
+
+| 항목 | 수정과 검증 |
+| --- | --- |
+| P2-1 Exit 검증 실패 | 소유권 검증 실패를 Exit 요청 결과로 게시하고 Controller 이벤트 루프를 계속 실행한다. 정책 Pending 상태와 빈 세션에서 실패를 주입해 TUI 유지, 오류 표시, Resize, Help 이동 및 소유권 조건 복구 후 Exit 성공을 확인했다. [Controller의 `pump()`](../src/controller.c) |
+| P2-2 Stop All 진단 | 완료된 배치의 대상과 현재 배치에서 발생한 Stop 오류를 Lifecycle 내부 조회로 읽는다. 대상별 결과·실행 ID·errno를 Exit와 Activity Log에 게시한다. Chrome 정리 성공, Codex Running과 `ETIMEDOUT` 공존, 늦은 종료 뒤 실패 기록 보존, 이전 배치 진단 배제와 재시도를 확인했다. Exit에서 현재 인스턴스 상태는 요청 이유 아래에 따로 표시한다. [`collect_exit_report()`](../src/controller.c) · [`arg_lifecycle_stop_all_target()`](../src/lifecycle_manager_internal.h) · [Exit 화면](../src/screens_exit.c) |
+| P2-3 Monitor 회복 | 미복구 스냅샷 오류가 있는 동안 기존 주기로 Lifecycle을 다시 조회한다. 마지막 인스턴스 정리 때 조회가 한 번 또는 세 번 실패하도록 주입했다. 실패 중 Unavailable, 복구 뒤 CPU Usage·Memory 0과 CPU Share Idle, 이후 추가 Lifecycle poll 중단을 확인했다. [Controller의 `pump()`](../src/controller.c) |
+| P3-1 선택 Stop 거절 | 해당 호출에서 생성된 Stop 결과를 사용한다. StopUnit의 `EACCES`와 백엔드 메시지를 게시하고, 새 시도 전 조회가 실패하면 이전 오류 대신 일반 실패 메시지를 표시한다. [`request_stop()`](../src/controller.c) · [`arg_lifecycle_stop_with_result()`](../src/lifecycle_manager_internal.h) |
+
+Ubuntu 24.04.4 LTS·WSL2의 일반 사용자 환경에서 다음 검증을 수행했다.
+
+- 기본·C11 `-Wall -Wextra -Werror` 클린 빌드 및 `./arg --help` 통과.
+- 전체 C 17/17개, Python PTY 27/27개 통과. Controller 집중 회귀, Lifecycle Manager·프로세스 어댑터와 UI 이식 회귀를 포함한다.
+- Controller·Lifecycle·UI 소스 및 Controller 테스트의 GCC `-fanalyzer -Werror` 통과.
+- 격리 사본의 Controller·Lifecycle C 실행 파일 3개와 Controller·화면 PTY 21개에서 ASan·UBSan·LeakSanitizer 통과. 전체 회귀와 누수 검사는 승인된 일반 사용자 권한으로 실행했다.
+- #22와 #23 최신 본문 및 기준 브랜치 diff를 다시 대조했다. UI 변경은 Exit의 진단 본문에 한정되며 Theme·Layout·Menu·Monitor 화면, Controller View와 Lifecycle 공개 헤더의 diff는 비어 있다.
+
 ## 알려진 백엔드 결함
 
 | 잔여 결함 | 인수에 미치는 영향 |

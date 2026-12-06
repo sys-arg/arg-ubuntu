@@ -436,7 +436,8 @@ static ArgResult pump(void *context)
         break;
     case 'e':
         view->exit.request.state = ARG_REQUEST_PARTIAL;
-        view->exit.request.error = (ArgStatusError){ARG_FAILED, "One scope is still running"};
+        view->exit.request.error = (ArgStatusError){ARG_FAILED,
+            "One scope is still running\nCodex CLI: Lifecycle Stop (result 5, errno 110)"};
         fixture->instances[0].error = (ArgStatusError){ARG_FAILED, "Scope stop failed"};
         break;
     case 'c':

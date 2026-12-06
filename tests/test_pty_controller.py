@@ -128,6 +128,33 @@ class ControllerPtyTest(unittest.TestCase):
         self.expect_exit(b"released=1 restored=0 failed=1\n")
         self.assertNotIn(b"\x1b[?1049h", self.drain())
 
+    def test_exit_verification_failure_keeps_tui_for_retry(self):
+        self.start("exit-verification", "tests/.build/test_controller")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOB\r")
+        frame = self.read_until(b"Cannot verify arg.slice ownership")
+        self.assertNotIn(b"\x1b[?1049l", frame)
+        self.assertIsNone(self.process.poll())
+
+        self.set_size(60, 20)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"Cannot verify arg.slice ownership")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Close ARG safely")
+        os.write(self.master, b"\x1bOF\x1bOA\r")
+        self.read_until(b"How to launch managed programs")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Close ARG safely")
+
+        os.write(self.commands, b"o")
+        self.assertTrue(select.select([self.process.stderr], [], [], 5)[0])
+        self.assertEqual(self.process.stderr.readline(), b"ownership restored\n")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOH\x1bOB\r")
+        self.expect_exit(b"")
+
     def test_input_and_resize_while_process_poll_is_blocked(self):
         self.start("process-poll", "tests/.build/test_controller")
         os.write(self.master, b"\r")

@@ -356,6 +356,42 @@ static void test_mixed_completion_deadline(void)
     ArgLifecycleStopAll result = arg_lifecycle_stop_all_status(m);
     assert(!result.pending && !result.all_programs_stopped && result.result == ARG_FAILED);
     assert(result.targets == 2 && result.completed == 1 && result.failed == 1);
+    bool cleaned;
+    ArgLifecycleStopResult cause;
+    assert(arg_lifecycle_stop_all_target(m, fixture.records[0].id, &cleaned, &cause));
+    assert(cleaned && cause.result == ARG_OK);
+    assert(arg_lifecycle_stop_all_target(m, fixture.records[1].id, &cleaned, &cause));
+    assert(!cleaned && cause.result == ARG_FAILED && cause.system_errno == ETIMEDOUT);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).targets == 0);
+    assert(!arg_lifecycle_stop_all_target(m, fixture.records[1].id, &cleaned, &cause));
+    review_finish(m);
+}
+
+static void test_stop_diagnostic_provenance(void)
+{
+    setup();
+    ArgLifecycleManager *m = review_manager();
+    ArgInstanceId selected = fixture.records[0].id;
+    ArgLifecycleStopResult attempt;
+    fixture.denied[0] = true;
+    assert(arg_lifecycle_stop_with_result(m, selected, &attempt) == ARG_FAILED);
+    assert(attempt.requested && attempt.system_errno == EACCES);
+    fail_allocation = true;
+    assert(arg_lifecycle_stop_with_result(m, selected, &attempt) == ARG_FAILED);
+    assert(!attempt.requested && info(m, 0).stop.system_errno == EACCES);
+
+    fixture.denied[0] = false;
+    assert(arg_lifecycle_stop(m, selected) == ARG_OK);
+    fixture.now += 10;
+    assert(arg_lifecycle_stop_all(m) == ARG_OK);
+    fixture.now += 9991; /* The selected Stop expires before the new batch's Stop. */
+    finish_child(1);
+    fixture.inactive[1] = fixture.empty[1] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(info(m, 0).stop.system_errno == ETIMEDOUT);
+    bool cleaned;
+    assert(arg_lifecycle_stop_all_target(m, selected, &cleaned, &attempt));
+    assert(!cleaned && !attempt.requested && !attempt.system_errno && attempt.result == ARG_OK);
     review_finish(m);
 }
 
@@ -482,7 +518,7 @@ int main(void)
     assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_destroy(m) == ARG_OK);
     test_terminal_evidence(); test_deadline_errors(false); test_deadline_errors(true);
     test_publication_after_stop(false); test_publication_after_stop(true);
-    test_pid_deadline_recovery(); test_mixed_completion_deadline();
+    test_pid_deadline_recovery(); test_mixed_completion_deadline(); test_stop_diagnostic_provenance();
     for (unsigned all = 0; all < 2; ++all) {
         test_completion_deadline(all, 9999, 0);
         test_completion_deadline(all, 10000, 0);

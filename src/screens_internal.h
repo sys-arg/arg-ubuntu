@@ -52,7 +52,7 @@ void screens_stop_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Screen
 void screens_stop_action(Screens *ui, const ArgTuiSnapshot *snapshot,
                          const ArgTuiController *ctl, bool back);
 void screens_stop_focus(Screens *ui, const ArgTuiSnapshot *snapshot);
-void screens_stop_errors(const ArgTuiSnapshot *snapshot, ScreenView *view);
+void screens_current_instance_errors(const ArgTuiSnapshot *snapshot, ScreenView *view);
 
 void screens_help_view(const Screens *ui, ScreenView *view);
 void screens_help_action(Screens *ui, bool back);

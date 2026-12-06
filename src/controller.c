@@ -3,6 +3,7 @@
 #include "controller.h"
 #include "app_scope.h"
 #include "application_registry.h"
+#include "lifecycle_manager_internal.h"
 #include "lifecycle_process_adapter.h"
 #include "resource_controller.h"
 #include "cgroup_manager_internal.h"
@@ -124,6 +125,7 @@ typedef struct {
     bool poll_needed;
     bool exit_cleanup_started;
     StopOutcome stop, exit;
+    char *exit_report; /* Owned by this completion until publication. */
     char detail[384];
     char process_startup_detail[192];
 } Completion;
@@ -152,6 +154,7 @@ struct ArgController {
     char run_detail[384];
     char stop_detail[384];
     char exit_detail[384];
+    char *exit_report;
     char fatal_detail[512];
     bool started;
     bool working;
@@ -785,7 +788,8 @@ static void finish_stop(Programs *programs, StopOutcome *out)
 static void request_stop(Programs *programs, Work work, Completion *done)
 {
     StopOutcome *out = &done->stop;
-    ArgResult status = arg_lifecycle_stop(programs->life, work.instance);
+    ArgLifecycleStopResult attempt;
+    ArgResult status = arg_lifecycle_stop_with_result(programs->life, work.instance, &attempt);
     *out = (StopOutcome){.id = work.request_id, .state = ARG_REQUEST_FAILED, .result = status};
     /* Once accepted, Lifecycle returns OK even if its Monitor copy fails. */
     if (status == ARG_OK) {
@@ -795,10 +799,14 @@ static void request_stop(Programs *programs, Work work, Completion *done)
         ArgLifecycleInfo info;
         if (arg_lifecycle_find(programs->life, work.instance, &info) == ARG_OK) {
             out->sent = info.stop_accepted;
-            if (!out->sent && info.stop.requested)
-                lifecycle_error(out->detail, sizeof out->detail, info.stop.result,
-                                info.stop.stage, info.stop.system_errno, &info.stop.error);
+            if (!out->sent && attempt.requested)
+                lifecycle_error(out->detail, sizeof out->detail, attempt.result,
+                                attempt.stage, attempt.system_errno, &attempt.error);
         }
+    } else if (attempt.requested && attempt.result == status &&
+               (attempt.system_errno || attempt.error.system_errno || attempt.error.message[0])) {
+        lifecycle_error(out->detail, sizeof out->detail, status, attempt.stage,
+                        attempt.system_errno, &attempt.error);
     } else {
         snprintf(out->detail, sizeof out->detail, "Lifecycle Stop request failed (result %d)", status);
     }
@@ -836,6 +844,43 @@ static void verify_exit(Programs *programs, Completion *done)
     out->state = ARG_REQUEST_SUCCEEDED;
 }
 
+static void collect_exit_report(const Programs *programs, Completion *done, size_t count)
+{
+    enum { ROW_SIZE = 512 };
+    char *summary = done->exit.detail;
+    size_t used = strlen(summary);
+    char *report = count <= (SIZE_MAX - used - 1) / ROW_SIZE ?
+                   malloc(used + 1 + count * ROW_SIZE) : NULL;
+    if (!report) {
+        snprintf(summary + used, sizeof done->exit.detail - used,
+                 ". Target diagnostics unavailable");
+        return;
+    }
+    memcpy(report, summary, used + 1);
+    for (const ProcessRecord *record = programs->records; record && count; record = record->next) {
+        ArgLifecycleStopResult cause;
+        bool cleaned_up;
+        if (!arg_lifecycle_stop_all_target(programs->life, record->id, &cleaned_up, &cause))
+            continue;
+        char detail[384];
+        if (cause.result != ARG_OK)
+            lifecycle_error(detail, sizeof detail, cause.result, cause.stage,
+                            cause.system_errno, &cause.error);
+        else
+            snprintf(detail, sizeof detail, "%s", cleaned_up ? "Termination and cleanup confirmed" :
+                     "No current Stop All diagnostic available");
+        for (char *p = detail; *p; ++p)
+            if (*p == '\n' || *p == '\r')
+                *p = ' ';
+        snprintf(report + used, ROW_SIZE, "\n%s: %s [%016" PRIx64 "%016" PRIx64 "]",
+                 program_catalog[record->program].label, detail,
+                 record->id.words[0], record->id.words[1]);
+        used += strlen(report + used);
+        --count;
+    }
+    done->exit_report = report;
+}
+
 static void finish_exit(Programs *programs, Completion *done)
 {
     ArgLifecycleStopAll all = arg_lifecycle_stop_all_status(programs->life);
@@ -862,6 +907,8 @@ static void finish_exit(Programs *programs, Completion *done)
         snprintf(done->exit.detail, sizeof done->exit.detail,
                  "Stop All incomplete (%zu/%zu cleaned up, %zu failed, result %d)",
                  all.completed, all.targets, all.failed, done->exit.result);
+        if (all.failed)
+            collect_exit_report(programs, done, all.targets);
     }
     programs->exit_id = 0;
 }
@@ -1044,6 +1091,7 @@ static bool receive_completion(ArgController *controller, Completion *done)
     if (completed) {
         *done = controller->completion;
         controller->completion.processes = (ProcessSnapshot){0};
+        controller->completion.exit_report = NULL;
         controller->completed = false;
     }
     pthread_mutex_unlock(&controller->mutex);
@@ -1235,11 +1283,11 @@ static void publish_policy(ArgController *controller, const Completion *done)
     log_message(controller, ARG_LOG_WARNING, controller->weight_detail);
 }
 
-static void publish_stop_outcome(ArgController *controller, const StopOutcome *out,
-                                 ArgRequestStatus *request, char detail[384], bool exit)
+static bool publish_stop_outcome(ArgController *controller, const StopOutcome *out,
+                                  ArgRequestStatus *request, char detail[384], bool exit)
 {
     if (!out->id || request->id != out->id || request->state != ARG_REQUEST_PENDING)
-        return;
+        return false;
     request->state = out->state;
     request->error = (ArgStatusError){.result = out->result};
     if (out->detail[0]) {
@@ -1264,6 +1312,29 @@ static void publish_stop_outcome(ArgController *controller, const StopOutcome *o
     log_message(controller, out->state == ARG_REQUEST_FAILED || out->state == ARG_REQUEST_PARTIAL ||
                 out->detail[0] ?
                 ARG_LOG_WARNING : ARG_LOG_INFO, message);
+    return true;
+}
+
+static void publish_exit_outcome(ArgController *controller, Completion *done)
+{
+    ArgRequestStatus *request = &controller->view.exit.request;
+    if (!publish_stop_outcome(controller, &done->exit, request, controller->exit_detail, true) ||
+        !done->exit_report)
+        return;
+
+    controller->exit_report = done->exit_report;
+    done->exit_report = NULL;
+    request->error.detail = controller->exit_report;
+    const char *line = strchr(controller->exit_report, '\n');
+    while (line) {
+        ++line;
+        const char *end = strchr(line, '\n');
+        int length = end ? (int)(end - line) : (int)strlen(line);
+        char message[576];
+        snprintf(message, sizeof message, "Stop All #%" PRIu64 " %.*s", request->id, length, line);
+        log_message(controller, ARG_LOG_WARNING, message);
+        line = end;
+    }
 }
 
 static ArgGroupMetrics unavailable_metrics(void)
@@ -1558,18 +1629,10 @@ static ArgResult pump(void *context)
                 observe_run_result(controller, done.process_at, published);
             publish_stop_outcome(controller, &done.stop, &controller->view.stop_request,
                                  controller->stop_detail, false);
-            publish_stop_outcome(controller, &done.exit, &controller->view.exit.request,
-                                 controller->exit_detail, true);
+            publish_exit_outcome(controller, &done);
             controller->exit_cleanup_started = done.exit_cleanup_started;
             if (controller->exit_cleanup_started || controller->view.exit.may_close_tui)
                 controller->registry_retry_at = (struct timespec){0};
-            /* Preserve the existing error return for a failed read-only Exit
-             * check during policy recovery, when no program was launched. */
-            if (done.kind == WORK_EXIT && done.exit.state == ARG_REQUEST_FAILED &&
-                done.status != ARG_OK && controller->policy_pending && !controller->view.instance_count &&
-                !done.poll_needed)
-                snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
-                         "Stop All verification failed. %s", controller->exit_detail);
             struct timespec now = monotonic_now();
             controller->poll_at = add_ms(now, PROCESS_POLL_MS);
             controller->background_at = add_ms(now, BACKGROUND_GAP_MS);
@@ -1593,6 +1656,7 @@ static ArgResult pump(void *context)
             }
         }
         free_process_snapshot(&done.processes);
+        free(done.exit_report);
         ++controller->view.revision;
     }
     if (controller->fatal_detail[0])
@@ -1620,7 +1684,9 @@ static ArgResult pump(void *context)
         work.kind = WORK_RECHECK;
     else if (registry_failed && deadline_due(now, controller->registry_retry_at))
         work = (Work){.kind = WORK_SCAN, .generation = controller->last_registry_generation};
-    else if (controller->poll_needed && deadline_due(now, controller->poll_at))
+    /* A failed snapshot still needs refresh after the last program exits. */
+    else if ((controller->poll_needed || controller->process_snapshot_failed) &&
+             deadline_due(now, controller->poll_at))
         work.kind = WORK_POLL;
     else
         return ARG_OK;
@@ -1786,6 +1852,8 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
     ArgRequestStatus accepted = {.id = work.request_id, .state = ARG_REQUEST_PENDING};
     controller->last_id = accepted.id;
     if (work.kind == WORK_EXIT) {
+        free(controller->exit_report);
+        controller->exit_report = NULL;
         controller->view.exit = (ArgExitView){.mode = ARG_EXIT_STOP_ALL, .request = accepted};
         log_message(controller, ARG_LOG_INFO, "Exit requested with Stop All");
     } else if (work.kind == WORK_STOP) {
@@ -1826,6 +1894,7 @@ static ArgResult ack_terminal(void *context, ArgTerminalHandoffId id, ArgTermina
 
 static void release(ArgController *controller)
 {
+    free(controller->exit_report);
     free_process_snapshot(&controller->processes);
     arg_monitor_destroy(controller->monitor);
     arg_state_io_close(controller->state);
@@ -1940,6 +2009,7 @@ void arg_controller_destroy(ArgController *controller)
      * unconsumed completion may still own an independently allocated view. */
     pthread_join(controller->worker, NULL);
     free_process_snapshot(&controller->completion.processes);
+    free(controller->completion.exit_report);
     pthread_cond_destroy(&controller->wake);
     pthread_mutex_destroy(&controller->mutex);
     release(controller);

@@ -60,7 +60,7 @@ void screens_exit_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Screen
     screen_request(view, "Exit request", &exit->request, ui->exit_id);
     if (exit->request.state == ARG_REQUEST_PARTIAL || exit->request.state == ARG_REQUEST_FAILED) {
         screen_text(view, "Choose an exit mode again to retry, or Cancel to return to Main.");
-        screens_stop_errors(snapshot, view);
+        screens_current_instance_errors(snapshot, view);
     } else {
         screen_text(view, "Save work before stopping programs.");
     }

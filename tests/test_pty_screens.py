@@ -382,8 +382,10 @@ class ScreensPtyTest(unittest.TestCase):
         self.press(END + ENTER, "SELECT A FEATURE")
         self.assertEqual(self.requests, [])
         self.press(ENTER + HOME + DOWN + ENTER, "Exit request: Pending")
-        self.publish(b"e", "Exit request: Partially complete", "One scope is still running",
-                     "Scope stop failed")
+        partial = self.publish(b"e", "Exit request: Partially complete", "One scope is still running",
+                               "Codex CLI: Lifecycle Stop (result 5, errno 110)",
+                               "Current instance status", "Scope stop failed")
+        self.assertLess(partial.index("errno 110"), partial.index("Current instance status"))
         self.assertIsNone(self.process.poll())
         self.press(ENTER, "Exit request: Pending")
         self.publish(b"c", "Waiting for terminal cleanup")

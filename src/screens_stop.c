@@ -101,16 +101,21 @@ static void describe_instance(const Screens *ui, const ArgTuiSnapshot *snapshot,
     screen_error(view, "Instance reason", instance->error);
 }
 
-void screens_stop_errors(const ArgTuiSnapshot *snapshot, ScreenView *view)
+void screens_current_instance_errors(const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
+    bool heading = false;
     for (size_t i = 0; i < snapshot->instance_count; ++i) {
         const ArgInstanceView *instance = &snapshot->instances[i];
         if (!instance->termination_confirmed &&
             (instance->error.result != ARG_OK || instance->error.detail)) {
+            if (!heading) {
+                screen_heading(view, "Current instance status");
+                heading = true;
+            }
             screen_line(view, "%s [%016" PRIx64 "%016" PRIx64 "]: %s",
                         screen_program_label(snapshot, instance->program),
                         instance->id.words[0], instance->id.words[1], instance_state(instance->state));
-            screen_error(view, "Stop reason", instance->error);
+            screen_error(view, "Instance reason", instance->error);
         }
     }
 }
