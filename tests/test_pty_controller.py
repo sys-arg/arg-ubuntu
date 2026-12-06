@@ -31,7 +31,7 @@ class ControllerPtyTest(unittest.TestCase):
             check=True,
         )
 
-    def start(self, mode):
+    def start(self, mode, driver=None):
         self.master, self.slave = pty.openpty()
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
@@ -44,7 +44,7 @@ class ControllerPtyTest(unittest.TestCase):
             env.pop(key, None)
         try:
             self.process = subprocess.Popen(
-                [self.driver, str(read_end), mode], stdin=self.slave, stdout=self.slave,
+                [driver or self.driver, str(read_end), mode], stdin=self.slave, stdout=self.slave,
                 stderr=subprocess.PIPE, pass_fds=(read_end,), env=env,
             )
         finally:
@@ -127,6 +127,44 @@ class ControllerPtyTest(unittest.TestCase):
         os.write(self.commands, b"r")
         self.expect_exit(b"released=1 restored=0 failed=1\n")
         self.assertNotIn(b"\x1b[?1049h", self.drain())
+
+    def test_input_and_resize_while_process_poll_is_blocked(self):
+        self.start("process-poll", "tests/.build/test_controller")
+        os.write(self.master, b"\r")
+        self.read_until(b"Agent\x1b[K")
+        os.write(self.master, b"\r")
+        self.read_until(b"Installed / Ready")
+        os.write(self.master, b"\r")
+        self.read_until(b"Run request: Pending")
+        stderr = self.process.stderr
+        self.assertTrue(select.select([stderr], [], [], 5)[0])
+        self.assertEqual(stderr.readline(), b"poll entered\n")
+
+        self.set_size(60, 20)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"Compact")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"App\x1b[K")
+        os.write(self.master, b"\r")
+        self.read_until(b"Codex CLI")
+        self.assertIsNone(self.process.poll())
+
+        self.set_size(80, 24)
+        self.process.send_signal(signal.SIGWINCH)
+        self.read_until(b"Standard")
+        os.write(self.commands, b"r")
+        self.read_until(b"Succeeded")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Agent\x1b[K")
+        os.write(self.master, b"\x1b")
+        self.read_until(b"Main / Standard")
+        os.write(self.master, b"\x1bOF\r")
+        self.read_until(b"Stop All and Exit")
+        os.write(self.master, b"\x1bOB\r")
+        self.read_until(b"Exit pending")
+        self.assertIsNone(self.process.poll())
+        os.write(self.commands, b"e")
+        self.expect_exit(b"")
 
 
 if __name__ == "__main__":

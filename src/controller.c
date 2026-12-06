@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "controller.h"
+#include "app_scope.h"
 #include "application_registry.h"
+#include "lifecycle_process_adapter.h"
 #include "resource_controller.h"
 #include "cgroup_manager_internal.h"
 
@@ -11,9 +13,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-typedef enum { WORK_START, WORK_SCAN, WORK_APPLY, WORK_RECHECK, WORK_EXIT } WorkKind;
+typedef enum {
+    WORK_START, WORK_SCAN, WORK_RUN, WORK_POLL, WORK_APPLY, WORK_RECHECK, WORK_STOP, WORK_EXIT
+} WorkKind;
+
+enum {
+    PROCESS_POLL_MS = 200, BACKGROUND_GAP_MS = 100, REGISTRY_RETRY_MS = 1000,
+    /* #17 uses five seconds of monotonic time after starting the launch. */
+    RUN_CONFIRM_MS = 5000
+};
 
 static const ArgProgramView program_catalog[] = {
     {.id = "codex", .group = ARG_GROUP_AGENT, .label = "Codex CLI"},
@@ -45,14 +56,75 @@ typedef struct {
 typedef struct {
     WorkKind kind;
     ArgPolicySelection selection;
+    size_t program;
+    uint64_t generation;
+    ArgRequestId request_id;
+    ArgInstanceId instance;
 } Work;
+
+typedef struct ProcessRecord {
+    struct ProcessRecord *next;
+    ArgInstanceId id;
+    size_t program;
+    uint64_t registry_generation;
+    dev_t native_device;
+    ino_t native_inode;
+    char app_error[192];
+} ProcessRecord;
+
+typedef struct {
+    ArgCgroupManager *cgroup;
+    ArgProcessManager *process;
+    ArgLifecycleManager *life;
+    ProcessRecord *records;
+    ArgRequestId stop_id, exit_id;
+    ArgInstanceId stop_target;
+    bool exit_cleanup_started;
+} Programs;
+
+typedef struct {
+    char detail[384];
+    char cgroup[ARG_CGROUP_PATH_MAX];
+    bool observed;
+    bool escaped;
+    bool launch_failed;
+} ProcessText;
+
+/* Ownership moves from the worker to the main thread with the completion. */
+typedef struct {
+    ArgInstanceView *instances;
+    ArgScope *scopes;
+    ProcessText *text;
+    size_t count;
+} ProcessSnapshot;
+
+typedef struct {
+    ArgRequestId id;
+    ArgRequestState state;
+    ArgResult result;
+    bool sent;
+    char detail[384];
+} StopOutcome;
 
 typedef struct {
     WorkKind kind;
     ArgResult status;
     ArgPolicyResult policy;
     RegistrySnapshot registry;
+    ProcessSnapshot processes;
+    ArgRequestId request_id;
+    ArgInstanceId instance_id;
+    struct timespec process_at;
+    ArgResult run_status;
+    ArgResult observation_status;
+    ArgResult process_startup;
+    bool registry_updated;
+    bool policy_updated;
+    bool poll_needed;
+    bool exit_cleanup_started;
+    StopOutcome stop, exit;
     char detail[384];
+    char process_startup_detail[192];
 } Completion;
 
 struct ArgController {
@@ -63,12 +135,21 @@ struct ArgController {
     RegistrySnapshot registry;
     ArgProgramView programs[PROGRAM_COUNT];
     ArgSetupTargetView xterm;
+    ProcessSnapshot processes;
     ArgScopeSnapshot scopes;
     ArgTuiSnapshot view;
     ArgRequestId last_id;
+    ArgInstanceId run_instance;
     ArgPolicyResult policy;
     struct timespec retry_at;
+    struct timespec poll_at;
+    struct timespec background_at;
+    struct timespec run_deadline;
+    struct timespec registry_retry_at;
+    uint64_t registry_retry_generation;
     char weight_detail[384];
+    char run_detail[384];
+    char stop_detail[384];
     char exit_detail[384];
     char fatal_detail[512];
     bool started;
@@ -76,9 +157,13 @@ struct ArgController {
     bool policy_pending;
     bool policy_blocks_exit;
     bool monitor_failed;
+    bool process_available;
+    bool exit_cleanup_started;
+    bool poll_needed;
+    bool process_snapshot_failed;
 
-    /* Only the exchange is shared. Manager, policy and Registry objects live
-     * on the worker. The main thread owns the published view, Monitor and log. */
+    /* The backend owns its managers and Registry. The main thread owns the
+     * published view, Monitor and log. Only the exchange is shared. */
     pthread_t worker;
     pthread_mutex_t mutex;
     pthread_cond_t wake;
@@ -87,6 +172,8 @@ struct ArgController {
     bool queued;
     bool completed;
     bool stopping;
+    bool shutdown_busy;
+    bool shutdown_done;
 };
 
 static void log_message(ArgController *controller, ArgLogLevel level, const char *detail)
@@ -94,6 +181,36 @@ static void log_message(ArgController *controller, ArgLogLevel level, const char
     arg_log_append(controller->log, &(ArgLogEntry){
         .timestamp = time(NULL), .level = level, .message = detail,
     });
+}
+
+static struct timespec monotonic_now(void)
+{
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now : (struct timespec){0};
+}
+
+static bool clock_known(struct timespec time)
+{
+    return time.tv_sec != 0 || time.tv_nsec != 0;
+}
+
+static struct timespec add_ms(struct timespec time, long milliseconds)
+{
+    if (!clock_known(time))
+        return time;
+    time.tv_sec += milliseconds / 1000;
+    time.tv_nsec += (milliseconds % 1000) * 1000000L;
+    if (time.tv_nsec >= 1000000000L) {
+        ++time.tv_sec;
+        time.tv_nsec -= 1000000000L;
+    }
+    return time;
+}
+
+static bool deadline_due(struct timespec now, struct timespec deadline)
+{
+    return now.tv_sec > deadline.tv_sec ||
+           (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
 }
 
 static ArgResult cgroup_status(ArgCgroupResult result)
@@ -120,9 +237,8 @@ static void format_cgroup_error(char *out, size_t size, const char *action,
 
 static void check_exit(ArgCgroupManager *manager, Completion *done)
 {
-    /* The parent cgroup's populated flag includes descendants. The current
-     * product owns no lifecycle records, so even an owned populated slice
-     * cannot authorize stopping any program. Check without changing Units. */
+    /* The parent flag includes descendants, including scopes from an earlier
+     * Controller session. Leave any such processes untouched. */
     ArgCgroupUnit parent;
     ArgCgroupError error;
     ArgCgroupResult status = arg_cgroup_observe(manager, "arg.slice", &parent, &error);
@@ -213,7 +329,7 @@ static bool registry_is_current(ArgRegistryStatus status)
 }
 
 static void scan_registry(ArgRegistry **owner, const ArgStateIo *state,
-                          RegistrySnapshot *snapshot)
+                          uint64_t after_generation, RegistrySnapshot *snapshot)
 {
     const char *stage = "initialization";
     ArgResult result = *owner ? ARG_OK : arg_registry_create(owner);
@@ -231,6 +347,13 @@ static void scan_registry(ArgRegistry **owner, const ArgStateIo *state,
         }
         snapshot->status = arg_registry_status(*owner);
         if (result == ARG_OK && registry_is_current(snapshot->status)) {
+            if (snapshot->status.generation <= after_generation) {
+                snapshot->status.state = ARG_REGISTRY_FAILED;
+                snapshot->status.result = ARG_UNAVAILABLE;
+                snprintf(snapshot->error, sizeof snapshot->error,
+                         "Registry did not publish a new generation");
+                return;
+            }
             for (size_t i = 0; i < PROGRAM_COUNT; ++i)
                 copy_registry_program(*owner, program_catalog[i].id, &snapshot->programs[i]);
             copy_registry_xterm(*owner, snapshot);
@@ -247,12 +370,541 @@ static void scan_registry(ArgRegistry **owner, const ArgStateIo *state,
              *reason ? reason : "Registry could not provide a current result");
 }
 
+static bool ready_program(const RegistryProgram *program)
+{
+    return program->presence == ARG_PROGRAM_PRESENT && program->executable == ARG_CHECK_PASSED &&
+           program->runtime == ARG_CHECK_PASSED;
+}
+
+static void process_error(char *detail, size_t size, const ArgProcessInfo *info)
+{
+    static const char *const stages[] = {
+        [ARG_LAUNCH_NONE] = "status", [ARG_LAUNCH_REGISTRY] = "Registry",
+        [ARG_LAUNCH_POLICY] = "CPUWeight", [ARG_LAUNCH_SESSION] = "session",
+        [ARG_LAUNCH_FORK] = "fork", [ARG_LAUNCH_SETSID] = "setsid",
+        [ARG_LAUNCH_IO] = "launch I/O", [ARG_LAUNCH_EXEC] = "exec",
+        [ARG_LAUNCH_SCOPE] = "scope", [ARG_LAUNCH_IDENTITY] = "process identity",
+        [ARG_LAUNCH_CHILD] = "direct child",
+    };
+    const char *stage = (unsigned)info->stage < sizeof stages / sizeof *stages ?
+                        stages[info->stage] : "status";
+    const char *message = info->cgroup_error.result != ARG_CGROUP_OK ?
+                          info->cgroup_error.message : "";
+    int system_errno = info->system_errno ? info->system_errno : info->cgroup_error.system_errno;
+    if (system_errno)
+        snprintf(detail, size, "Process %s (result %d, errno %d)%s%s", stage,
+                 info->result, system_errno, *message ? ": " : "", message);
+    else
+        snprintf(detail, size, "Process %s (result %d)%s%s", stage,
+                 info->result, *message ? ": " : "", message);
+}
+
+static void free_process_snapshot(ProcessSnapshot *snapshot)
+{
+    free(snapshot->instances);
+    free(snapshot->scopes);
+    free(snapshot->text);
+    *snapshot = (ProcessSnapshot){0};
+}
+
+static bool same_instance(ArgInstanceId a, ArgInstanceId b)
+{
+    return a.words[0] == b.words[0] && a.words[1] == b.words[1];
+}
+
+static ArgResult read_app_target(void *context, ArgInstanceId id, ArgAppScopeTarget *out)
+{
+    Programs *programs = context;
+    ArgProcessInfo info;
+    ArgResult status = arg_process_find(programs->process, id, &info);
+    if (status != ARG_OK)
+        return status;
+    const ProcessRecord *record = programs->records;
+    while (record && !same_instance(record->id, id))
+        record = record->next;
+    if (!record || !record->native_inode || record->registry_generation != info.registry_generation ||
+        !info.scope_confirmed || (!info.scope_escaped && !info.main_pid_confirmed))
+        return ARG_UNAVAILABLE;
+    *out = (ArgAppScopeTarget){
+        .id = info.id, .group = info.group, .state = info.state,
+        .pid = info.scope_escaped ? info.escaped_pid : info.main_pid,
+        .start_time = info.scope_escaped ? info.escaped_start_time : info.main_start_time,
+        .native_device = record->native_device, .native_inode = record->native_inode,
+        .scope_generation = info.scope_generation, .scope = info.scope,
+    };
+    memcpy(out->program, info.program, sizeof out->program);
+    out->direct_child_unreaped = !info.child_reaped && out->pid == info.child_pid;
+    return ARG_OK;
+}
+
+static ArgResult poll_launches(void *context)
+{
+    Programs *programs = context;
+    ArgResult status = arg_process_poll(programs->process);
+    if (status != ARG_OK)
+        return status;
+    const ArgAppScopeTracker tracker = {programs, read_app_target};
+    bool reobserve = false;
+    for (ProcessRecord *record = programs->records; record; record = record->next) {
+        ArgProcessInfo info;
+        if (arg_process_find(programs->process, record->id, &info) != ARG_OK)
+            continue;
+        record->app_error[0] = '\0';
+        if (info.group != ARG_GROUP_APP || !info.scope_escaped)
+            continue;
+        ArgAppScopeReport report = {0};
+        ArgResult repaired = arg_app_scope_reconcile(programs->cgroup, &tracker, record->id, &report);
+        /* Observe through #17 after every possible write or verified re-entry.
+         * A failed repair for one record never changes the source poll result. */
+        reobserve |= report.may_have_sent || report.membership_verified;
+        if (repaired != ARG_OK || !report.membership_verified) {
+            const ArgCgroupError *error = report.error.result != ARG_CGROUP_OK ?
+                                          &report.error : &report.mutation_error;
+            int number = report.system_errno ? report.system_errno : error->system_errno;
+            snprintf(record->app_error, sizeof record->app_error,
+                     "App Scope reentry (result %d, stage %d, errno %d)%s%.110s",
+                     repaired, report.stage, number, error->message[0] ? ": " : "", error->message);
+        }
+    }
+    return reobserve ? arg_process_poll(programs->process) : ARG_OK;
+}
+
+static size_t count_launches(const void *context)
+{
+    return arg_process_count(((const Programs *)context)->process);
+}
+
+static ArgResult read_launch(const void *context, size_t index, ArgLifecycleObservation *out)
+{
+    return arg_lifecycle_process_read(((const Programs *)context)->process, index, out);
+}
+
+static void lifecycle_error(char *detail, size_t size, const ArgLifecycleInfo *info)
+{
+    static const char *const stages[] = {
+        [ARG_LIFECYCLE_NONE] = "status", [ARG_LIFECYCLE_TRACKER] = "tracker",
+        [ARG_LIFECYCLE_PID] = "PID", [ARG_LIFECYCLE_SCOPE] = "scope",
+        [ARG_LIFECYCLE_STOP] = "Stop", [ARG_LIFECYCLE_CLEANUP] = "cleanup",
+    };
+    const char *stage = (unsigned)info->stage < sizeof stages / sizeof *stages ?
+                        stages[info->stage] : "status";
+    const ArgCgroupError *error = &info->error;
+    int number = info->system_errno ? info->system_errno : error->system_errno;
+    snprintf(detail, size, "Lifecycle %s (result %d, errno %d)%s%s", stage, info->result,
+             number, error->message[0] ? ": " : "", error->message);
+}
+
+static bool confirmed_end(const ArgLifecycleInfo *life, const ArgProcessInfo *process)
+{
+    /* Require both owners to agree while #53's termination proof is under
+     * review. #17 retains the child and the original main's exit evidence. */
+    return life->termination_confirmed && process->child_reaped && !process->scope_escaped &&
+           !process->owned_and_populated &&
+           (process->state == ARG_INSTANCE_EXITED || process->state == ARG_INSTANCE_FAILED);
+}
+
+static void observe_process(const Programs *programs, const ProcessRecord *record,
+                            ArgInstanceView *view, ProcessText *text, bool *poll_needed)
+{
+    const ArgProgramView *program = &program_catalog[record->program];
+    *view = (ArgInstanceView){.id = record->id, .program = program->id, .group = program->group};
+    ArgProcessInfo process;
+    ArgLifecycleInfo life;
+    ArgResult status = arg_process_find(programs->process, record->id, &process);
+    if (status == ARG_OK && (process.group != program->group ||
+        strncmp(process.program, program->id, sizeof process.program) != 0 ||
+        process.registry_generation != record->registry_generation))
+        status = ARG_FAILED;
+    text->launch_failed = status == ARG_OK && process.state == ARG_INSTANCE_FAILED;
+    if (status != ARG_OK) {
+        view->error.result = status;
+        snprintf(text->detail, sizeof text->detail, "Cannot read Process Manager state (result %d)", status);
+    } else if (arg_lifecycle_find(programs->life, record->id, &life) != ARG_OK) {
+        /* An accepted launch may be visible before its first lifecycle poll. */
+        view->state = process.state == ARG_INSTANCE_STARTING ? ARG_INSTANCE_STARTING : ARG_INSTANCE_UNKNOWN;
+        view->error.result = process.result == ARG_OK ? ARG_UNAVAILABLE : process.result;
+        if (text->launch_failed)
+            process_error(text->detail, sizeof text->detail, &process);
+        else if (view->state != ARG_INSTANCE_STARTING)
+            snprintf(text->detail, sizeof text->detail, "Lifecycle observation unavailable (result %d)",
+                     view->error.result);
+    } else {
+        text->observed = true;
+        text->escaped = process.scope_escaped;
+        view->termination_confirmed = confirmed_end(&life, &process);
+        view->stop_available = life.stop_available && !life.stop_pending &&
+                               !life.termination_confirmed && !text->escaped;
+        view->main_pid_confirmed = life.main_pid_confirmed && process.main_pid_confirmed &&
+                                   life.owned_and_populated && process.owned_and_populated &&
+                                   life.scope_generation && life.scope_generation == process.scope_generation &&
+                                   life.main_pid > 0 && life.main_pid == process.main_pid &&
+                                   life.main_start_time && life.main_start_time == process.main_start_time &&
+                                   !text->escaped && !view->termination_confirmed;
+        view->main_pid = view->main_pid_confirmed ? life.main_pid : 0;
+        view->state = life.state;
+        view->error.result = life.result;
+        if (text->escaped) {
+            view->state = ARG_INSTANCE_UNKNOWN;
+            view->error.result = process.result == ARG_OK ? ARG_UNAVAILABLE : process.result;
+            char detail[192];
+            process_error(detail, sizeof detail, &process);
+            snprintf(text->detail, sizeof text->detail, "Program left its ARG scope. %.160s%s%.180s",
+                     detail, record->app_error[0] ? ". " : "", record->app_error);
+        } else if ((life.state == ARG_INSTANCE_EXITED || life.termination_confirmed) &&
+                   !view->termination_confirmed) {
+            view->state = ARG_INSTANCE_UNKNOWN;
+            view->error.result = life.result == ARG_OK ? ARG_UNAVAILABLE : life.result;
+            if (life.result != ARG_OK)
+                lifecycle_error(text->detail, sizeof text->detail, &life);
+            else
+                snprintf(text->detail, sizeof text->detail, "Program termination is unconfirmed");
+        } else if (life.state == ARG_INSTANCE_RUNNING &&
+                   (!view->main_pid_confirmed || !life.owned_and_populated || life.result != ARG_OK)) {
+            view->state = ARG_INSTANCE_UNKNOWN;
+            view->error.result = ARG_UNAVAILABLE;
+            snprintf(text->detail, sizeof text->detail, "Cannot confirm Running in the ARG scope");
+        } else if (text->launch_failed && life.stage == ARG_LIFECYCLE_NONE &&
+                   !(view->termination_confirmed && life.state == ARG_INSTANCE_EXITED)) {
+            view->error.result = process.result;
+            process_error(text->detail, sizeof text->detail, &process);
+        } else if (life.result != ARG_OK && life.stage != ARG_LIFECYCLE_NONE) {
+            lifecycle_error(text->detail, sizeof text->detail, &life);
+        } else if (process.result != ARG_OK && !view->termination_confirmed) {
+            process_error(text->detail, sizeof text->detail, &process);
+        }
+        *poll_needed |= !view->termination_confirmed || !life.cleanup_complete;
+    }
+    *poll_needed |= !view->termination_confirmed;
+    view->error.detail = text->detail[0] ? text->detail : NULL;
+}
+
+static void snapshot_processes(const Programs *programs, Completion *done)
+{
+    ProcessSnapshot *snapshot = &done->processes;
+    size_t count = 0;
+    for (const ProcessRecord *record = programs->records; record; record = record->next)
+        ++count;
+    if (!count)
+        return;
+    snapshot->instances = calloc(count, sizeof *snapshot->instances);
+    snapshot->scopes = calloc(count, sizeof *snapshot->scopes);
+    snapshot->text = calloc(count, sizeof *snapshot->text);
+    if (!snapshot->instances || !snapshot->scopes || !snapshot->text) {
+        free_process_snapshot(snapshot);
+        done->observation_status = ARG_FAILED;
+        done->poll_needed = true;
+        return;
+    }
+
+    ArgScopeSnapshot borrowed = {0};
+    ArgResult status = arg_lifecycle_scopes(programs->life, &borrowed);
+    if (status != ARG_OK && done->kind != WORK_RUN)
+        done->observation_status = status;
+    for (const ProcessRecord *record = programs->records; record; record = record->next) {
+        size_t i = snapshot->count++;
+        ArgInstanceView *view = &snapshot->instances[i];
+        ProcessText *text = &snapshot->text[i];
+        observe_process(programs, record, view, text, &done->poll_needed);
+        ArgScope *scope = &snapshot->scopes[i];
+        *scope = (ArgScope){
+            .instance = view->id, .group = view->group, .state = view->state,
+            .main_pid_confirmed = view->main_pid_confirmed, .main_pid = view->main_pid,
+        };
+        if (view->termination_confirmed)
+            scope->state = ARG_INSTANCE_EXITED;
+        for (size_t j = 0; j < borrowed.count && !view->termination_confirmed; ++j) {
+            const ArgScope *observed = &borrowed.entries[j];
+            if (!same_instance(view->id, observed->instance))
+                continue;
+            if (observed->group == view->group && observed->owned_and_populated &&
+                observed->scope_generation && observed->cgroup_path && observed->cgroup_path[0] == '/') {
+                snprintf(text->cgroup, sizeof text->cgroup, "%s", observed->cgroup_path);
+                scope->cgroup_path = text->cgroup;
+                scope->owned_and_populated = true;
+                scope->scope_generation = observed->scope_generation;
+            }
+            break;
+        }
+    }
+}
+
+static void run_program(Programs *programs, ArgResourceController *resource,
+                        ArgRegistry **registry, const ArgStateIo *state, Work work,
+                        Completion *done)
+{
+    done->request_id = work.request_id;
+    if (!programs->process || !programs->life || !*registry) {
+        done->run_status = ARG_UNAVAILABLE;
+        snprintf(done->detail, sizeof done->detail, "Execution backend or Registry unavailable");
+        return;
+    }
+    done->registry_updated = true;
+    ArgRegistryStatus current = arg_registry_status(*registry);
+    if (!registry_is_current(current) || current.generation != work.generation) {
+        done->registry.status = (ArgRegistryStatus){.state = ARG_REGISTRY_FAILED,
+                                                    .result = ARG_UNAVAILABLE};
+        snprintf(done->registry.error, sizeof done->registry.error, "Registry generation changed before Run");
+    } else {
+        scan_registry(registry, state, work.generation, &done->registry);
+    }
+    if (!registry_is_current(done->registry.status)) {
+        done->run_status = done->registry.status.result;
+        snprintf(done->detail, sizeof done->detail, "%s", done->registry.error);
+        return;
+    }
+    const RegistryProgram *entry = &done->registry.programs[work.program];
+    if (!ready_program(entry)) {
+        done->run_status = ARG_UNAVAILABLE;
+        snprintf(done->detail, sizeof done->detail, "%s",
+                 entry->detail[0] ? entry->detail : "Program is no longer Ready");
+        return;
+    }
+
+    /* Reserve tracking before the backend can accept and create a child. */
+    ProcessRecord *record = calloc(1, sizeof *record);
+    if (!record) {
+        done->run_status = ARG_FAILED;
+        snprintf(done->detail, sizeof done->detail, "Cannot allocate Run instance tracking");
+        return;
+    }
+    ArgProgramId id = program_catalog[work.program].id;
+    record->registry_generation = done->registry.status.generation;
+    if (program_catalog[work.program].group == ARG_GROUP_APP) {
+        const ArgRegistryProgram *found = NULL;
+        struct stat native;
+        errno = 0;
+        if (arg_registry_find(*registry, id, &found) != ARG_OK || !found->target ||
+            stat(found->target, &native) != 0 || !S_ISREG(native.st_mode)) {
+            done->run_status = ARG_UNAVAILABLE;
+            snprintf(done->detail, sizeof done->detail,
+                     "Cannot verify Chrome native target from Registry (errno %d)", errno);
+            free(record);
+            return;
+        }
+        record->native_device = native.st_dev;
+        record->native_inode = native.st_ino;
+    }
+    ArgProcessInfo error = {0};
+    done->run_status = arg_process_launch(programs->process, *registry, id,
+                                          record->registry_generation, &record->id, &error);
+    if (done->run_status == ARG_OK)
+        done->process_at = monotonic_now();
+    /* Launch prepares CPUWeight itself. Read back its latest policy outcome. */
+    done->policy_updated = arg_resource_get(resource, &done->policy) == ARG_OK;
+    done->status = done->policy.verification == ARG_POLICY_PENDING ? ARG_BUSY :
+                   done->policy.verification == ARG_POLICY_APPLIED ? ARG_OK : ARG_FAILED;
+    if (done->run_status != ARG_OK) {
+        if (error.stage == ARG_LAUNCH_POLICY && done->policy_updated &&
+            error.cgroup_error.result == ARG_CGROUP_OK)
+            error.cgroup_error = done->policy.preparation_error;
+        error.result = done->run_status;
+        process_error(done->detail, sizeof done->detail, &error);
+        free(record);
+        return;
+    }
+    done->instance_id = record->id;
+    record->program = work.program;
+    record->next = programs->records;
+    programs->records = record;
+    snapshot_processes(programs, done);
+    done->poll_needed = true;
+}
+
+static void start_process_manager(ArgCgroupManager *manager, ArgResourceController *resource,
+                                  ArgProcessManager **process, Completion *done)
+{
+    errno = 0;
+    done->process_startup = arg_process_create(manager, resource, process);
+    int error = errno;
+    if (done->process_startup == ARG_OK)
+        return;
+    const char *reason = done->process_startup == ARG_UNAVAILABLE ? "SIGCHLD reaping is unavailable" :
+                         done->process_startup == ARG_FAILED ? "allocation failed" :
+                         "shared backend objects are invalid";
+    snprintf(done->process_startup_detail, sizeof done->process_startup_detail,
+             "Cannot initialize Process Manager: %s (result %d, errno %d)",
+             reason, done->process_startup, error);
+}
+
+static void start_lifecycle(Programs *programs, Completion *done)
+{
+    if (!programs->process)
+        return;
+    ArgLifecycleSource source = {programs, poll_launches, count_launches, read_launch};
+    done->process_startup = arg_lifecycle_create(programs->cgroup, source, &programs->life);
+    if (done->process_startup != ARG_OK)
+        snprintf(done->process_startup_detail, sizeof done->process_startup_detail,
+                 "Cannot initialize Lifecycle Manager (result %d)", done->process_startup);
+}
+
+static void finish_stop(Programs *programs, StopOutcome *out)
+{
+    ArgLifecycleInfo life;
+    if (arg_lifecycle_find(programs->life, programs->stop_target, &life) != ARG_OK ||
+        life.stop_pending)
+        return;
+
+    *out = (StopOutcome){.id = programs->stop_id, .state = ARG_REQUEST_FAILED};
+    ArgProcessInfo process;
+    if (arg_process_find(programs->process, programs->stop_target, &process) == ARG_OK &&
+        confirmed_end(&life, &process) && life.cleanup_complete) {
+        out->state = ARG_REQUEST_SUCCEEDED;
+    } else {
+        out->result = life.result == ARG_OK ? ARG_UNAVAILABLE : life.result;
+        if (life.result != ARG_OK)
+            lifecycle_error(out->detail, sizeof out->detail, &life);
+        else
+            snprintf(out->detail, sizeof out->detail, "Stop termination or cleanup is unconfirmed");
+    }
+    programs->stop_id = 0;
+}
+
+static void request_stop(Programs *programs, Work work, Completion *done)
+{
+    StopOutcome *out = &done->stop;
+    ArgResult status = arg_lifecycle_stop(programs->life, work.instance);
+    ArgLifecycleInfo info;
+    bool observed = arg_lifecycle_find(programs->life, work.instance, &info) == ARG_OK;
+    *out = (StopOutcome){.id = work.request_id, .state = ARG_REQUEST_FAILED, .result = status};
+    /* #53 can return a snapshot error after sending StopUnit. Retain the
+     * request ID whenever the instance says the operation is still pending. */
+    if (status == ARG_OK || (observed && info.stop_pending)) {
+        programs->stop_target = work.instance;
+        programs->stop_id = work.request_id;
+        out->state = ARG_REQUEST_PENDING;
+        out->sent = observed && info.stop_accepted;
+        if (status != ARG_OK)
+            snprintf(out->detail, sizeof out->detail, "Stop observation returned result %d after dispatch", status);
+        else if (observed && !out->sent)
+            lifecycle_error(out->detail, sizeof out->detail, &info);
+    } else if (observed && info.result != ARG_OK) {
+        lifecycle_error(out->detail, sizeof out->detail, &info);
+    } else {
+        snprintf(out->detail, sizeof out->detail, "Lifecycle Stop request failed (result %d)", status);
+    }
+    snapshot_processes(programs, done);
+    done->poll_needed |= programs->stop_id != 0;
+}
+
+static bool any_stop_pending(const Programs *programs)
+{
+    for (const ProcessRecord *record = programs->records; record; record = record->next) {
+        ArgLifecycleInfo life;
+        if (arg_lifecycle_find(programs->life, record->id, &life) == ARG_OK && life.stop_pending)
+            return true;
+    }
+    return false;
+}
+
+static void verify_exit(Programs *programs, Completion *done)
+{
+    StopOutcome *out = &done->exit;
+    check_exit(programs->cgroup, done);
+    if (done->status != ARG_OK) {
+        out->result = done->status;
+        snprintf(out->detail, sizeof out->detail, "%s", done->detail);
+        return;
+    }
+    if (programs->life) {
+        out->result = arg_lifecycle_destroy(programs->life);
+        if (out->result != ARG_OK) {
+            snprintf(out->detail, sizeof out->detail, "Lifecycle cleanup is incomplete (result %d)", out->result);
+            return;
+        }
+        programs->life = NULL;
+        programs->exit_cleanup_started = true;
+    }
+    if (programs->process) {
+        out->result = arg_process_destroy(programs->process);
+        if (out->result != ARG_OK) {
+            programs->exit_cleanup_started = true;
+            snprintf(out->detail, sizeof out->detail, "Process Manager cleanup is incomplete (result %d)", out->result);
+            return;
+        }
+        programs->process = NULL;
+    }
+    out->state = ARG_REQUEST_SUCCEEDED;
+}
+
+static void finish_exit(Programs *programs, Completion *done)
+{
+    ArgLifecycleStopAll all = arg_lifecycle_stop_all_status(programs->life);
+    if (all.pending || any_stop_pending(programs))
+        return;
+    done->exit = (StopOutcome){.id = programs->exit_id, .state = ARG_REQUEST_FAILED};
+    if (all.result == ARG_OK && all.all_programs_stopped) {
+        for (const ProcessRecord *record = programs->records; record; record = record->next) {
+            ArgLifecycleInfo life;
+            ArgProcessInfo process;
+            if (arg_lifecycle_find(programs->life, record->id, &life) != ARG_OK ||
+                arg_process_find(programs->process, record->id, &process) != ARG_OK ||
+                !confirmed_end(&life, &process) || !life.cleanup_complete) {
+                done->exit.result = ARG_UNAVAILABLE;
+                snprintf(done->exit.detail, sizeof done->exit.detail,
+                         "Stop All: %s termination or cleanup is unconfirmed", program_catalog[record->program].id);
+                programs->exit_id = 0;
+                return;
+            }
+        }
+        verify_exit(programs, done);
+    } else {
+        done->exit.result = all.result == ARG_OK ? ARG_UNAVAILABLE : all.result;
+        if (all.completed && all.failed)
+            done->exit.state = ARG_REQUEST_PARTIAL;
+        snprintf(done->exit.detail, sizeof done->exit.detail,
+                 "Stop All incomplete (%zu/%zu cleaned up, %zu failed, result %d)",
+                 all.completed, all.targets, all.failed, done->exit.result);
+    }
+    programs->exit_id = 0;
+}
+
+static void request_exit(Programs *programs, Work work, Completion *done)
+{
+    StopOutcome *out = &done->exit;
+    *out = (StopOutcome){.id = work.request_id, .state = ARG_REQUEST_FAILED};
+    if (!programs->life) {
+        /* A retry can reach here after Lifecycle Manager has been released. */
+        if (programs->process && programs->exit_cleanup_started)
+            arg_process_poll(programs->process);
+        verify_exit(programs, done);
+        return;
+    }
+
+    ArgResult status = arg_lifecycle_stop_all(programs->life);
+    snapshot_processes(programs, done);
+    if (status != ARG_OK && !any_stop_pending(programs)) {
+        out->result = status;
+        snprintf(out->detail, sizeof out->detail, "Lifecycle Stop All request failed (result %d)", status);
+        return; /* The latest batch status may still belong to an older request. */
+    }
+    programs->exit_id = work.request_id;
+    out->state = ARG_REQUEST_PENDING;
+    if (status == ARG_OK)
+        finish_exit(programs, done);
+    else
+        snprintf(out->detail, sizeof out->detail, "Stop All observation returned result %d after dispatch", status);
+    done->poll_needed |= programs->exit_id != 0;
+}
+
+static void poll_programs(Programs *programs, Completion *done)
+{
+    ArgResult status = arg_lifecycle_poll(programs->life);
+    done->process_at = monotonic_now();
+    snapshot_processes(programs, done);
+    if (programs->stop_id)
+        finish_stop(programs, &done->stop);
+    if (programs->exit_id && status != ARG_FAILED)
+        finish_exit(programs, done);
+    done->poll_needed |= programs->stop_id || programs->exit_id;
+}
+
 static void *backend(void *context)
 {
     ArgController *controller = context;
     ArgCgroupManager *manager = NULL;
     ArgResourceController *resource = NULL;
     ArgRegistry *registry = NULL;
+    Programs programs = {0};
 
     pthread_mutex_lock(&controller->mutex);
     while (!controller->stopping) {
@@ -285,11 +937,20 @@ static void *backend(void *context)
                          done.status);
                 break;
             }
+            programs.cgroup = manager;
+            start_process_manager(manager, resource, &programs.process, &done);
+            start_lifecycle(&programs, &done);
             done.status = arg_resource_prepare(resource);
             break;
         }
         case WORK_SCAN:
-            scan_registry(&registry, controller->state, &done.registry);
+            scan_registry(&registry, controller->state, work.generation, &done.registry);
+            break;
+        case WORK_RUN:
+            run_program(&programs, resource, &registry, controller->state, work, &done);
+            break;
+        case WORK_POLL:
+            poll_programs(&programs, &done);
             break;
         case WORK_APPLY:
             done.status = arg_resource_apply(resource, work.selection);
@@ -297,11 +958,16 @@ static void *backend(void *context)
         case WORK_RECHECK:
             done.status = arg_resource_prepare(resource);
             break;
+        case WORK_STOP:
+            request_stop(&programs, work, &done);
+            break;
         case WORK_EXIT:
-            check_exit(manager, &done);
+            request_exit(&programs, work, &done);
             break;
         }
-        if (resource && work.kind != WORK_EXIT && work.kind != WORK_SCAN)
+        done.exit_cleanup_started = programs.exit_cleanup_started;
+        if (resource && (work.kind == WORK_START || work.kind == WORK_APPLY ||
+                         work.kind == WORK_RECHECK))
             arg_resource_get(resource, &done.policy);
 
         pthread_mutex_lock(&controller->mutex);
@@ -310,10 +976,42 @@ static void *backend(void *context)
     }
     pthread_mutex_unlock(&controller->mutex);
 
+    /* After a terminal error, preserve ownership and reap on this worker
+     * until both backends can release their objects. Never signal a program
+     * solely because the terminal disappeared. */
+    while (programs.life || programs.process) {
+        if (programs.life && arg_lifecycle_destroy(programs.life) == ARG_OK)
+            programs.life = NULL;
+        if (!programs.life && programs.process && arg_process_destroy(programs.process) == ARG_OK)
+            programs.process = NULL;
+        if (!programs.process && !programs.life)
+            break;
+        pthread_mutex_lock(&controller->mutex);
+        if (!controller->shutdown_busy) {
+            controller->shutdown_busy = true;
+            pthread_cond_broadcast(&controller->wake);
+        }
+        pthread_mutex_unlock(&controller->mutex);
+        struct timespec pause = {.tv_nsec = PROCESS_POLL_MS * 1000000L};
+        while (nanosleep(&pause, &pause) < 0 && errno == EINTR) {}
+        if (programs.life)
+            arg_lifecycle_poll(programs.life);
+        else
+            arg_process_poll(programs.process);
+    }
+    while (programs.records) {
+        ProcessRecord *next = programs.records->next;
+        free(programs.records);
+        programs.records = next;
+    }
     if (registry)
         arg_registry_destroy(registry);
     arg_resource_destroy(resource);
     arg_cgroup_close(manager);
+    pthread_mutex_lock(&controller->mutex);
+    controller->shutdown_done = true;
+    pthread_cond_broadcast(&controller->wake);
+    pthread_mutex_unlock(&controller->mutex);
     return NULL;
 }
 
@@ -340,6 +1038,7 @@ static bool receive_completion(ArgController *controller, Completion *done)
     bool completed = controller->completed;
     if (completed) {
         *done = controller->completion;
+        controller->completion.processes = (ProcessSnapshot){0};
         controller->completed = false;
     }
     pthread_mutex_unlock(&controller->mutex);
@@ -356,6 +1055,15 @@ static void reset_registry_view(ArgController *controller, const char *detail,
     }
     controller->xterm.presence = ARG_PROGRAM_PRESENCE_UNKNOWN;
     controller->xterm.detail = detail;
+}
+
+static void publish_registry_scanning(ArgController *controller, const char *message)
+{
+    controller->registry.status.state = ARG_REGISTRY_SCANNING;
+    controller->registry.status.result = ARG_BUSY;
+    controller->registry.status.reason = ARG_REGISTRY_REASON_NONE;
+    reset_registry_view(controller, "Registry scan in progress", ARG_PROGRAM_ISSUE_NONE);
+    log_message(controller, ARG_LOG_INFO, message);
 }
 
 static void publish_registry_scan(ArgController *controller, const RegistrySnapshot *snapshot)
@@ -380,8 +1088,7 @@ static void publish_registry_scan(ArgController *controller, const RegistrySnaps
         program->runtime = entry->runtime;
         program->issue = entry->issue;
         program->detail = entry->detail[0] ? entry->detail : NULL;
-        if (program->presence == ARG_PROGRAM_PRESENT && program->executable == ARG_CHECK_PASSED &&
-            program->runtime == ARG_CHECK_PASSED)
+        if (ready_program(entry))
             ++ready;
         if (program->detail) {
             char message[512];
@@ -519,29 +1226,243 @@ static void publish_policy(ArgController *controller, const Completion *done)
     log_message(controller, ARG_LOG_WARNING, controller->weight_detail);
 }
 
-static void publish_exit(ArgController *controller, const Completion *done)
+static void publish_stop_outcome(ArgController *controller, const StopOutcome *out,
+                                 ArgRequestStatus *request, char detail[384], bool exit)
 {
-    ArgExitView *exit = &controller->view.exit;
-    if (done->status == ARG_OK) {
-        exit->request.state = ARG_REQUEST_SUCCEEDED;
-        exit->all_programs_stopped = true;
-        exit->may_close_tui = true;
-    } else {
-        exit->request.state = ARG_REQUEST_FAILED;
-        snprintf(controller->exit_detail, sizeof controller->exit_detail, "%s", done->detail);
-        exit->request.error = (ArgStatusError){done->status, controller->exit_detail};
-        log_message(controller, ARG_LOG_WARNING, controller->exit_detail);
-        /* Exit was accepted between policy attempts with no evidence of a
-         * pending mutation. A failed read-only check still permits process
-         * cleanup through the TUI's error return. */
-        if (controller->policy_pending)
-            snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
-                     "Stop All verification failed. %s", controller->exit_detail);
+    if (!out->id || request->id != out->id || request->state != ARG_REQUEST_PENDING)
+        return;
+    request->state = out->state;
+    request->error = (ArgStatusError){.result = out->result};
+    if (out->detail[0]) {
+        snprintf(detail, 384, "%s", out->detail);
+        request->error.detail = detail;
     }
+    if (exit && out->state == ARG_REQUEST_SUCCEEDED) {
+        controller->view.exit.all_programs_stopped = true;
+        controller->view.exit.may_close_tui = true;
+    }
+
+    const char *action = exit ? "Stop All" : "Stop";
+    char message[448];
+    if (out->detail[0]) {
+        snprintf(message, sizeof message, "%s request #%" PRIu64 ": %s", action, out->id, out->detail);
+    } else {
+        const char *state = out->state == ARG_REQUEST_SUCCEEDED ? "termination and cleanup confirmed" :
+                            out->state == ARG_REQUEST_FAILED ? "failed" :
+                            out->sent ? "accepted by backend, awaiting termination" : "awaiting verification";
+        snprintf(message, sizeof message, "%s request #%" PRIu64 ": %s", action, out->id, state);
+    }
+    log_message(controller, out->state == ARG_REQUEST_FAILED || out->state == ARG_REQUEST_PARTIAL ||
+                out->detail[0] ?
+                ARG_LOG_WARNING : ARG_LOG_INFO, message);
+}
+
+static ArgGroupMetrics unavailable_metrics(void)
+{
+    return (ArgGroupMetrics){
+        .cpu_percent.state = ARG_METRIC_UNAVAILABLE,
+        .cpu_share.state = ARG_METRIC_UNAVAILABLE,
+        .memory_mib.state = ARG_METRIC_UNAVAILABLE,
+    };
+}
+
+static void clear_monitor_metrics(ArgController *controller)
+{
+    controller->view.agent_metrics = unavailable_metrics();
+    controller->view.app_metrics = unavailable_metrics();
+}
+
+static bool scope_active(const ArgScope *scope)
+{
+    return scope && scope->state != ARG_INSTANCE_STOPPING && scope->state != ARG_INSTANCE_EXITED;
+}
+
+static bool same_scope_input(const ArgScope *now, const ArgScope *old)
+{
+    if (!scope_active(now) || !scope_active(old))
+        return scope_active(now) == scope_active(old);
+    if (now->owned_and_populated != old->owned_and_populated)
+        return false;
+    return !now->owned_and_populated || (now->scope_generation == old->scope_generation &&
+                                        strcmp(now->cgroup_path, old->cgroup_path) == 0);
+}
+
+/* A sample can remain rate-limited after an observation invalidates it. Keep
+ * valid groups and PID-only changes visible without advancing the baselines. */
+static void update_monitor_view(ArgController *controller, const ProcessSnapshot *previous,
+                                const ProcessSnapshot *next)
+{
+    ArgGroupMetrics *metrics[] = {
+        [ARG_GROUP_AGENT] = &controller->view.agent_metrics,
+        [ARG_GROUP_APP] = &controller->view.app_metrics,
+    };
+    bool changed[2] = {0};
+    size_t running[2] = {0};
+    /* The record list only prepends new instances. Lost snapshots are empty. */
+    size_t added = next->count > previous->count ? next->count - previous->count : 0;
+    for (size_t i = 0; i < next->count; ++i) {
+        const ArgScope *now = &next->scopes[i];
+        const ArgScope *old = i >= added && i - added < previous->count ?
+                              &previous->scopes[i - added] : NULL;
+        if (scope_active(now) && now->main_pid_confirmed)
+            ++running[now->group];
+        if (!same_scope_input(now, old))
+            changed[now->group] = true;
+    }
+    for (size_t i = 0; i < sizeof metrics / sizeof *metrics; ++i) {
+        if (changed[i])
+            *metrics[i] = unavailable_metrics();
+        metrics[i]->running = running[i];
+        if (changed[0] || changed[1])
+            metrics[i]->cpu_share = (ArgMetric){.state = ARG_METRIC_UNAVAILABLE};
+    }
+}
+
+static void publish_processes(ArgController *controller, Completion *done)
+{
+    ProcessSnapshot *previous = &controller->processes;
+    ProcessSnapshot *next = &done->processes;
+    if (done->observation_status != ARG_OK) {
+        if (!controller->process_snapshot_failed)
+            log_message(controller, ARG_LOG_WARNING, "Lifecycle Monitor snapshot unavailable");
+        clear_monitor_metrics(controller);
+    } else
+        update_monitor_view(controller, previous, next);
+    for (size_t i = 0; i < next->count; ++i) {
+        const ArgInstanceView *view = &next->instances[i];
+        if (view->state == ARG_INSTANCE_STARTING)
+            continue;
+        /* A newly accepted Run adds the newest row. */
+        size_t old = done->kind == WORK_RUN && i > 0 ? i - 1 : i;
+        bool known = old < previous->count && same_instance(view->id, previous->instances[old].id);
+        if (known && view->state == previous->instances[old].state &&
+            view->termination_confirmed == previous->instances[old].termination_confirmed &&
+            !strcmp(next->text[i].detail, previous->text[old].detail))
+            continue;
+
+        static const char *const states[] = {
+            [ARG_INSTANCE_UNKNOWN] = "Unknown", [ARG_INSTANCE_RUNNING] = "Running",
+            [ARG_INSTANCE_STOPPING] = "Stopping", [ARG_INSTANCE_EXITED] = "Exited",
+            [ARG_INSTANCE_FAILED] = "Failed", [ARG_INSTANCE_CLEANUP_FAILED] = "Cleanup Failed",
+        };
+        char message[480];
+        snprintf(message, sizeof message, "%s [%016" PRIx64 "%016" PRIx64 "]: %s%s%s",
+                 view->program, view->id.words[0], view->id.words[1], states[view->state],
+                 view->error.detail ? ": " : "", view->error.detail ? view->error.detail : "");
+        log_message(controller, view->error.detail ? ARG_LOG_WARNING : ARG_LOG_INFO, message);
+    }
+    free_process_snapshot(previous);
+    *previous = *next;
+    *next = (ProcessSnapshot){0};
+    controller->view.instances = previous->instances;
+    controller->view.instance_count = previous->count;
+    controller->scopes = (ArgScopeSnapshot){.entries = previous->scopes, .count = previous->count};
+    controller->poll_needed = done->poll_needed;
+    controller->process_snapshot_failed = done->observation_status != ARG_OK;
+}
+
+static void set_run_result(ArgController *controller, ArgRequestState state, ArgResult status,
+                           const char *detail)
+{
+    ArgRequestStatus *request = &controller->view.run_request;
+    request->state = state;
+    request->error = (ArgStatusError){.result = status};
+    if (detail) {
+        snprintf(controller->run_detail, sizeof controller->run_detail, "%s", detail);
+        request->error.detail = controller->run_detail;
+    }
+}
+
+static void publish_run(ArgController *controller, Completion *done)
+{
+    if (done->registry_updated) {
+        if (!registry_is_current(done->registry.status)) {
+            controller->registry_retry_generation = controller->registry.status.generation;
+            controller->registry_retry_at = add_ms(monotonic_now(), REGISTRY_RETRY_MS);
+        }
+        publish_registry_scan(controller, &done->registry);
+    }
+    if (done->policy_updated)
+        publish_policy(controller, done);
+    if (done->request_id != controller->view.run_request.id)
+        return;
+    if (done->run_status != ARG_OK) {
+        set_run_result(controller, ARG_REQUEST_FAILED, done->run_status, done->detail);
+        log_message(controller, ARG_LOG_WARNING, done->detail);
+        return;
+    }
+    controller->run_instance = done->instance_id;
+    controller->run_deadline = add_ms(done->process_at, RUN_CONFIRM_MS);
+    char message[144];
+    snprintf(message, sizeof message, "Run request #%" PRIu64 " accepted as [%016" PRIx64 "%016" PRIx64 "]",
+             done->request_id, done->instance_id.words[0], done->instance_id.words[1]);
+    log_message(controller, ARG_LOG_INFO, message);
+    publish_processes(controller, done);
+    if (!clock_known(controller->run_deadline)) {
+        static const char reason[] = "Cannot read Run confirmation clock";
+        set_run_result(controller, ARG_REQUEST_FAILED, ARG_FAILED, reason);
+        log_message(controller, ARG_LOG_WARNING, reason);
+    } else if (!controller->processes.count)
+        set_run_result(controller, ARG_REQUEST_PENDING, ARG_FAILED,
+                       "Cannot allocate a Process Manager snapshot");
+}
+
+static void observe_run_result(ArgController *controller, struct timespec observed_at)
+{
+    if (controller->view.run_request.state != ARG_REQUEST_PENDING)
+        return;
+    if (controller->process_snapshot_failed && !controller->processes.count) {
+        set_run_result(controller, ARG_REQUEST_PENDING, ARG_FAILED,
+                       "Cannot allocate a Process Manager snapshot");
+        return;
+    }
+    const ProcessSnapshot *snapshot = &controller->processes;
+    for (size_t i = 0; i < snapshot->count; ++i) {
+        const ArgInstanceView *instance = &snapshot->instances[i];
+        if (!same_instance(controller->run_instance, instance->id))
+            continue;
+        const ProcessText *text = &snapshot->text[i];
+        if (instance->state == ARG_INSTANCE_RUNNING) {
+            if (!clock_known(observed_at) || deadline_due(observed_at, controller->run_deadline))
+                return;
+            set_run_result(controller, ARG_REQUEST_SUCCEEDED, ARG_OK, NULL);
+            char message[96];
+            snprintf(message, sizeof message, "%s is running in its ARG scope", instance->program);
+            log_message(controller, ARG_LOG_INFO, message);
+        } else if (text->launch_failed || (text->observed && (instance->state == ARG_INSTANCE_FAILED ||
+                   instance->state == ARG_INSTANCE_EXITED || instance->state == ARG_INSTANCE_CLEANUP_FAILED))) {
+            ArgResult status = instance->error.result == ARG_OK ? ARG_UNAVAILABLE : instance->error.result;
+            const char *detail = instance->error.detail ? instance->error.detail :
+                                 "Program did not reach verified Running";
+            set_run_result(controller, ARG_REQUEST_FAILED, status, detail);
+            if (!instance->error.detail)
+                log_message(controller, ARG_LOG_WARNING, detail);
+        } else if (instance->state == ARG_INSTANCE_STARTING)
+            set_run_result(controller, ARG_REQUEST_PENDING, ARG_OK, NULL);
+        else
+            set_run_result(controller, ARG_REQUEST_PENDING, instance->error.result, instance->error.detail);
+        return;
+    }
+}
+
+static void expire_run(ArgController *controller, struct timespec now)
+{
+    if (controller->view.run_request.state != ARG_REQUEST_PENDING ||
+        !clock_known(controller->run_deadline) ||
+        (clock_known(now) && !deadline_due(now, controller->run_deadline)))
+        return;
+    const char *detail = clock_known(now) ? "Run confirmation timed out before verified Running" :
+                                          "Cannot read Run confirmation clock";
+    set_run_result(controller, ARG_REQUEST_FAILED, clock_known(now) ? ARG_UNAVAILABLE : ARG_FAILED,
+                   detail);
+    log_message(controller, ARG_LOG_WARNING, detail);
+    ++controller->view.revision;
 }
 
 static void sample_monitor(ArgController *controller)
 {
+    if (controller->process_snapshot_failed)
+        return;
     ArgResult result = arg_monitor_sample(controller->monitor, &controller->scopes);
     if (result == ARG_BUSY)
         return;
@@ -553,26 +1474,11 @@ static void sample_monitor(ArgController *controller)
         return;
     }
     if (!controller->monitor_failed) {
-        ArgGroupMetrics unavailable = {
-            .cpu_percent.state = ARG_METRIC_UNAVAILABLE,
-            .cpu_share.state = ARG_METRIC_UNAVAILABLE,
-            .memory_mib.state = ARG_METRIC_UNAVAILABLE,
-        };
-        controller->view.agent_metrics = unavailable;
-        controller->view.app_metrics = unavailable;
+        clear_monitor_metrics(controller);
         controller->monitor_failed = true;
         ++controller->view.revision;
         log_message(controller, ARG_LOG_WARNING, "Monitor sample unavailable");
     }
-}
-
-static bool retry_due(const ArgController *controller)
-{
-    struct timespec now;
-    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
-           (now.tv_sec > controller->retry_at.tv_sec ||
-            (now.tv_sec == controller->retry_at.tv_sec &&
-             now.tv_nsec >= controller->retry_at.tv_nsec));
 }
 
 static ArgResult pump(void *context)
@@ -601,39 +1507,90 @@ static ArgResult pump(void *context)
         }
         if (done.kind == WORK_SCAN) {
             publish_registry_scan(controller, &done.registry);
-        } else if (done.kind == WORK_EXIT) {
-            publish_exit(controller, &done);
+            controller->background_at = add_ms(monotonic_now(), BACKGROUND_GAP_MS);
+        } else if (done.kind == WORK_RUN) {
+            publish_run(controller, &done);
+            if (done.run_status == ARG_OK)
+                controller->poll_at = add_ms(monotonic_now(), PROCESS_POLL_MS);
+        } else if (done.kind == WORK_POLL || done.kind == WORK_STOP || done.kind == WORK_EXIT) {
+            if (done.kind != WORK_EXIT || done.processes.count || done.observation_status != ARG_OK)
+                publish_processes(controller, &done);
+            if (done.kind == WORK_POLL)
+                observe_run_result(controller, done.process_at);
+            publish_stop_outcome(controller, &done.stop, &controller->view.stop_request,
+                                 controller->stop_detail, false);
+            publish_stop_outcome(controller, &done.exit, &controller->view.exit.request,
+                                 controller->exit_detail, true);
+            controller->exit_cleanup_started = done.exit_cleanup_started;
+            /* Preserve the existing error return for a failed read-only Exit
+             * check during policy recovery, when no program was launched. */
+            if (done.kind == WORK_EXIT && done.exit.state == ARG_REQUEST_FAILED &&
+                done.status != ARG_OK && controller->policy_pending && !controller->view.instance_count &&
+                !done.poll_needed)
+                snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
+                         "Stop All verification failed. %s", controller->exit_detail);
+            struct timespec now = monotonic_now();
+            controller->poll_at = add_ms(now, PROCESS_POLL_MS);
+            controller->background_at = add_ms(now, BACKGROUND_GAP_MS);
         } else {
             publish_policy(controller, &done);
+            if (done.kind == WORK_RECHECK)
+                controller->background_at = add_ms(monotonic_now(), BACKGROUND_GAP_MS);
             /* Give the initial scan one turn before any policy recheck.
              * The policy's pending-write guards still apply to requests. */
             if (done.kind == WORK_START) {
+                controller->process_available = done.process_startup == ARG_OK;
+                if (!controller->process_available)
+                    log_message(controller, ARG_LOG_WARNING, done.process_startup_detail);
                 if (!queue_work(controller, (Work){.kind = WORK_SCAN})) {
                     snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
                              "Cannot queue Registry scan");
                     return ARG_FAILED;
                 }
-                controller->registry.status.state = ARG_REGISTRY_SCANNING;
-                controller->registry.status.result = ARG_BUSY;
-                controller->registry.status.reason = ARG_REGISTRY_REASON_NONE;
-                reset_registry_view(controller, "Registry scan in progress", ARG_PROGRAM_ISSUE_NONE);
-                log_message(controller, ARG_LOG_INFO, "Registry initial scan started");
+                publish_registry_scanning(controller, "Registry initial scan started");
             }
         }
+        free_process_snapshot(&done.processes);
         ++controller->view.revision;
     }
     if (controller->fatal_detail[0])
         return ARG_FAILED;
     if (controller->view.exit.may_close_tui)
         return ARG_OK;
+    struct timespec now = monotonic_now();
+    expire_run(controller, now);
     sample_monitor(controller);
-    if (!controller->working && controller->policy_pending && retry_due(controller) &&
-        !queue_work(controller, (Work){.kind = WORK_RECHECK})) {
-        snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
-                 "Cannot queue CPUWeight recheck");
-        return ARG_FAILED;
+    if (controller->exit_cleanup_started || controller->working || !clock_known(now) ||
+        !deadline_due(now, controller->background_at))
+        return ARG_OK;
+    /* A recheck gets the next turn when both are due. Each background
+     * completion leaves a UI input interval before queuing background work. */
+    Work work = {0};
+    if (controller->view.exit.request.state == ARG_REQUEST_PENDING ||
+        controller->view.stop_request.state == ARG_REQUEST_PENDING) {
+        if (!deadline_due(now, controller->poll_at))
+            return ARG_OK;
+        work.kind = WORK_POLL;
+    } else if (controller->policy_pending && deadline_due(now, controller->retry_at))
+        work.kind = WORK_RECHECK;
+    else if (controller->registry_retry_generation && deadline_due(now, controller->registry_retry_at))
+        work = (Work){.kind = WORK_SCAN, .generation = controller->registry_retry_generation};
+    else if (controller->poll_needed && deadline_due(now, controller->poll_at))
+        work.kind = WORK_POLL;
+    else
+        return ARG_OK;
+    if (queue_work(controller, work)) {
+        if (work.kind == WORK_SCAN) {
+            controller->registry_retry_generation = 0;
+            publish_registry_scanning(controller, "Registry recovery scan started");
+            ++controller->view.revision;
+        }
+        return ARG_OK;
     }
-    return ARG_OK;
+    snprintf(controller->fatal_detail, sizeof controller->fatal_detail,
+             "Cannot queue %s", work.kind == WORK_POLL ? "Process Manager poll" :
+                              work.kind == WORK_SCAN ? "Registry recovery scan" : "CPUWeight recheck");
+    return ARG_FAILED;
 }
 
 static const ArgTuiSnapshot *get_snapshot(const void *context)
@@ -642,16 +1599,19 @@ static const ArgTuiSnapshot *get_snapshot(const void *context)
     return &controller->view;
 }
 
+static size_t program_index(ArgProgramId id)
+{
+    for (size_t i = 0; i < PROGRAM_COUNT; ++i)
+        if (strcmp(id, program_catalog[i].id) == 0)
+            return i;
+    return PROGRAM_COUNT;
+}
+
 static bool valid_install_target(ArgInstallTarget target)
 {
     switch (target.kind) {
     case ARG_INSTALL_TARGET_PROGRAM:
-        if (!target.data.program)
-            return false;
-        for (size_t i = 0; i < PROGRAM_COUNT; ++i)
-            if (strcmp(target.data.program, program_catalog[i].id) == 0)
-                return true;
-        return false;
+        return target.data.program && program_index(target.data.program) != PROGRAM_COUNT;
     case ARG_INSTALL_TARGET_DEPENDENCY: return target.data.dependency == ARG_DEPENDENCY_XTERM;
     }
     return false;
@@ -688,10 +1648,24 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
     switch (request->kind) {
     case ARG_CTL_COMMAND:
         switch (request->data.command.type) {
-        case ARG_COMMAND_RUN:
-            return request->data.command.data.program && *request->data.command.data.program ?
-                   ARG_UNSUPPORTED : ARG_INVALID;
+        case ARG_COMMAND_RUN: {
+            ArgProgramId program = request->data.command.data.program;
+            if (!program || !*program)
+                return ARG_INVALID;
+            work.program = program_index(program);
+            if (work.program == PROGRAM_COUNT)
+                return ARG_INVALID;
+            if (strcmp(program, "codex") != 0 && strcmp(program, "chrome") != 0)
+                return ARG_UNSUPPORTED;
+            work.kind = WORK_RUN;
+            break;
+        }
         case ARG_COMMAND_STOP:
+            work.instance = request->data.command.data.instance;
+            if (!work.instance.words[0] && !work.instance.words[1])
+                return ARG_INVALID;
+            work.kind = WORK_STOP;
+            break;
         case ARG_COMMAND_EXIT:
             return ARG_UNSUPPORTED;
         case ARG_COMMAND_APPLY_WEIGHTS:
@@ -699,6 +1673,8 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
         default:
             return ARG_INVALID;
         }
+        if (work.kind == WORK_RUN || work.kind == WORK_STOP)
+            break;
         /* Legacy raw weights share the same policy path as explicit selections. */
         /* fall through */
     case ARG_CTL_APPLY_WEIGHT:
@@ -710,8 +1686,6 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
             return ARG_UNSUPPORTED;
         if (request->data.exit != ARG_EXIT_STOP_ALL)
             return ARG_INVALID;
-        if (controller->view.instance_count)
-            return ARG_UNAVAILABLE;
         work.kind = WORK_EXIT;
         break;
     case ARG_CTL_INSTALL_ONE:
@@ -735,20 +1709,56 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
         return ARG_INVALID;
     }
 
-    if (!controller->started || controller->working || controller->policy_blocks_exit ||
+    bool stop_pending = controller->view.stop_request.state == ARG_REQUEST_PENDING;
+    if (!controller->started || controller->working ||
+        (controller->policy_blocks_exit && work.kind != WORK_STOP) ||
         (work.kind == WORK_APPLY && controller->policy_pending) ||
-        controller->view.exit.may_close_tui)
+        controller->view.run_request.state == ARG_REQUEST_PENDING ||
+        controller->view.exit.request.state == ARG_REQUEST_PENDING ||
+        controller->view.exit.may_close_tui ||
+        (controller->exit_cleanup_started && work.kind != WORK_EXIT) ||
+        (stop_pending && work.kind != WORK_APPLY))
         return ARG_BUSY;
+    if (work.kind == WORK_STOP) {
+        size_t i = 0;
+        while (i < controller->view.instance_count &&
+               !same_instance(work.instance, controller->view.instances[i].id))
+            ++i;
+        if (i == controller->view.instance_count || !controller->view.instances[i].stop_available)
+            return ARG_UNAVAILABLE;
+    }
+    if (work.kind == WORK_RUN) {
+        if (!controller->process_available || !registry_is_current(controller->registry.status) ||
+            !ready_program(&controller->registry.programs[work.program]))
+            return ARG_UNAVAILABLE;
+        work.generation = controller->registry.status.generation;
+    }
     if (controller->last_id == UINT64_MAX)
         return ARG_FAILED;
+
+    work.request_id = controller->last_id + 1;
     if (!queue_work(controller, work))
         return ARG_FAILED;
-
-    ArgRequestStatus accepted = {.id = ++controller->last_id, .state = ARG_REQUEST_PENDING};
-    if (work.kind == WORK_EXIT)
+    ArgRequestStatus accepted = {.id = work.request_id, .state = ARG_REQUEST_PENDING};
+    controller->last_id = accepted.id;
+    if (work.kind == WORK_EXIT) {
         controller->view.exit = (ArgExitView){.mode = ARG_EXIT_STOP_ALL, .request = accepted};
-    else
+        log_message(controller, ARG_LOG_INFO, "Exit requested with Stop All");
+    } else if (work.kind == WORK_STOP) {
+        controller->view.stop_request = accepted;
+        char message[144];
+        snprintf(message, sizeof message, "Stop requested for [%016" PRIx64 "%016" PRIx64 "]",
+                 work.instance.words[0], work.instance.words[1]);
+        log_message(controller, ARG_LOG_INFO, message);
+    } else if (work.kind == WORK_RUN) {
+        controller->view.run_request = accepted;
+        controller->run_deadline = (struct timespec){0};
+        char message[96];
+        snprintf(message, sizeof message, "Run requested for %s", program_catalog[work.program].id);
+        log_message(controller, ARG_LOG_INFO, message);
+    } else {
         controller->view.weight_request = accepted;
+    }
     ++controller->view.revision;
     *out_id = accepted.id;
     return ARG_OK;
@@ -772,6 +1782,7 @@ static ArgResult ack_terminal(void *context, ArgTerminalHandoffId id, ArgTermina
 
 static void release(ArgController *controller)
 {
+    free_process_snapshot(&controller->processes);
     arg_monitor_destroy(controller->monitor);
     arg_state_io_close(controller->state);
     if (controller->lock_fd >= 0)
@@ -840,7 +1851,7 @@ ArgResult arg_controller_create(ArgActivityLog *log, ArgController **out,
             status = pthread_create(&controller->worker, NULL, backend, controller);
             if (status == 0) {
                 log_message(controller, ARG_LOG_INFO,
-                            "Program execution and automatic installation are unavailable");
+                            "Automatic installation is unavailable");
                 *out = controller;
                 return ARG_OK;
             }
@@ -874,10 +1885,17 @@ void arg_controller_destroy(ArgController *controller)
     pthread_mutex_lock(&controller->mutex);
     controller->stopping = true;
     pthread_cond_signal(&controller->wake);
+    while (!controller->shutdown_busy && !controller->shutdown_done)
+        pthread_cond_wait(&controller->wake, &controller->mutex);
+    bool busy = controller->shutdown_busy;
     pthread_mutex_unlock(&controller->mutex);
-    /* The worker returns any in-flight scan and destroys its Registry before
-     * State I/O and the Controller lock are released. */
+    if (busy)
+        log_message(controller, ARG_LOG_WARNING,
+                    "Process Manager cleanup is busy; retaining the backend and Controller lock");
+    /* After the TUI returns, join before releasing state or the lock. An
+     * unconsumed completion may still own an independently allocated view. */
     pthread_join(controller->worker, NULL);
+    free_process_snapshot(&controller->completion.processes);
     pthread_cond_destroy(&controller->wake);
     pthread_mutex_destroy(&controller->mutex);
     release(controller);
