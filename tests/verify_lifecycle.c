@@ -51,10 +51,14 @@ static ArgResult observe(void *context)
         ArgProcessInfo p;
         if (arg_process_get(v->processes, i, &p) != ARG_OK) return ARG_UNAVAILABLE;
         if (!p.scope_escaped) continue;
-        ArgAppScopeReport report;
+        ArgAppScopeReport report = {0};
         ArgAppScopeTracker reader = {v, tracked};
         if (arg_app_scope_reconcile(v->cgroup, &reader, p.id, &report) != ARG_OK ||
-            !report.membership_verified) return ARG_UNAVAILABLE;
+            !report.membership_verified) {
+            printf("REENTRY_FAILED pid=%ld stage=%d errno=%d\n", (long)p.escaped_pid,
+                report.stage, report.system_errno);
+            continue; /* Preserve per-instance failure; observe healthy peers. */
+        }
         printf("REENTRY pid=%ld sent=%d verified=%d\n", (long)report.pid,
             report.may_have_sent, report.membership_verified);
     }

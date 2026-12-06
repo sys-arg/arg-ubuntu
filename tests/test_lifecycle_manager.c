@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <sys/wait.h>
 #include "../src/lifecycle_manager.c"
 
@@ -8,11 +9,21 @@ static struct {
     ArgLifecycleObservation records[2];
     int gates[2];
     bool inactive[2], empty[2], denied[2];
-    bool source_error, read_error, bus_error, replace, hold_reap;
+    bool source_error, read_error, bus_error, replace, hold_reap, sample_error, fail_after_stop;
     unsigned stops[2], polls;
     int64_t now;
 } fixture;
 static bool fail_allocation;
+static bool deny_pidfd;
+long __real_syscall(long, ...);
+long __wrap_syscall(long number, ...)
+{
+    assert(number == SYS_pidfd_open);
+    va_list args; va_start(args, number);
+    pid_t pid = va_arg(args, pid_t); int flags = va_arg(args, int); va_end(args);
+    if (deny_pidfd) { errno = EACCES; return -1; }
+    return __real_syscall(number, pid, flags);
+}
 void *__real_calloc(size_t, size_t);
 void *__wrap_calloc(size_t count, size_t size)
 {
@@ -47,7 +58,7 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *m, const char *name,
     ArgCgroupUnit *out, ArgCgroupError *error)
 {
     assert(m); *error = (ArgCgroupError){0};
-    if (fixture.bus_error) { error->system_errno = ETIMEDOUT; return ARG_CGROUP_RETRY; }
+    if (fixture.bus_error) { error->result = ARG_CGROUP_RETRY; error->system_errno = ETIMEDOUT; return ARG_CGROUP_RETRY; }
     size_t i = index_for(name); *out = fixture.records[i].scope;
     if (fixture.inactive[i]) { strcpy(out->active_state, "inactive"); out->owned = false; }
     if (fixture.replace) ++out->invocation_id[0];
@@ -58,6 +69,10 @@ ArgCgroupResult arg_cgroup_sample(ArgCgroupManager *m, const ArgCgroupUnit *expe
     ArgCgroupSample *out, ArgCgroupError *error)
 {
     assert(m); *error = (ArgCgroupError){0};
+    if (fixture.sample_error) {
+        *error = (ArgCgroupError){.result = ARG_CGROUP_DENIED, .system_errno = EACCES};
+        return ARG_CGROUP_DENIED;
+    }
     size_t i = index_for(expected->name);
     *out = (ArgCgroupSample){.populated = !fixture.empty[i]};
     if (!fixture.empty[i]) {
@@ -80,6 +95,7 @@ ArgCgroupResult arg_cgroup_stop(ArgCgroupManager *m, const ArgCgroupUnit *expect
     ArgCgroupError *error)
 {
     assert(m); size_t i = index_for(expected->name); ++fixture.stops[i];
+    if (fixture.fail_after_stop) fail_allocation = true;
     *error = (ArgCgroupError){.result = fixture.denied[i] ? ARG_CGROUP_DENIED : ARG_CGROUP_OK,
         .system_errno = fixture.denied[i] ? EACCES : 0};
     return error->result;
@@ -156,6 +172,107 @@ static void finish_child(size_t i)
     assert(fixture.gates[i] >= 0); close(fixture.gates[i]); fixture.gates[i] = -1;
     siginfo_t status;
     assert(waitid(P_PID, (id_t)fixture.records[i].child_pid, &status, WEXITED | WNOWAIT) == 0);
+}
+
+static ArgLifecycleManager *review_manager(void)
+{
+    ArgLifecycleManager *m;
+    ArgLifecycleSource source = {&fixture, source_poll, source_count, source_read};
+    assert(arg_lifecycle_create((ArgCgroupManager *)(uintptr_t)1, source, &m) == ARG_OK);
+    return m;
+}
+
+static void review_finish(ArgLifecycleManager *m)
+{
+    for (size_t i = 0; i < 2; ++i) {
+        if (fixture.gates[i] >= 0) finish_child(i);
+        fixture.inactive[i] = fixture.empty[i] = true;
+    }
+    assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_destroy(m) == ARG_OK);
+}
+
+static void test_terminal_evidence(void)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    finish_child(0); fixture.empty[0] = true; /* Unit still active. */
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(info(m, 0).state == ARG_INSTANCE_UNKNOWN && !info(m, 0).termination_confirmed);
+    assert(scopes(m).count == 2);
+    fixture.inactive[0] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).termination_confirmed);
+    assert(lm_find(m, fixture.records[0].id)->main_fd == -1);
+    review_finish(m);
+
+    setup(); deny_pidfd = true; m = review_manager();
+    fixture.records[0].state = ARG_INSTANCE_EXITED;
+    fixture.records[0].main_pid_confirmed = false;
+    fixture.records[0].child_reaped = true; /* Faulty tracker; main is live. */
+    fixture.inactive[0] = fixture.empty[0] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK && !info(m, 0).termination_confirmed);
+    assert(lm_find(m, fixture.records[0].id)->main_fd < 0);
+    assert(info(m, 0).state != ARG_INSTANCE_EXITED && arg_lifecycle_destroy(m) == ARG_BUSY);
+    assert(kill(fixture.records[0].main_pid, 0) == 0);
+    deny_pidfd = false;
+    fixture.records[0].child_reaped = false;
+    fixture.records[0].state = ARG_INSTANCE_RUNNING; fixture.records[0].main_pid_confirmed = true;
+    fixture.inactive[0] = fixture.empty[0] = false;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    review_finish(m);
+
+    setup(); finish_child(0); assert(source_poll(&fixture) == ARG_OK);
+    fixture.inactive[0] = fixture.empty[0] = true; m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK && !info(m, 0).termination_confirmed);
+    fixture.records[0].main_exited = true; /* Owner's exact reaped main proof. */
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).termination_confirmed);
+    review_finish(m);
+
+    setup(); finish_child(0); assert(source_poll(&fixture) == ARG_OK);
+    fixture.records[0].main_pid = 0; fixture.records[0].main_start_time = 0;
+    fixture.records[0].state = ARG_INSTANCE_FAILED; fixture.records[0].result = ARG_FAILED;
+    fixture.records[0].system_errno = ENOENT; fixture.records[0].launch_stage = 7;
+    fixture.records[0].payload_not_started = true;
+    fixture.inactive[0] = fixture.empty[0] = true; m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).cleanup_complete);
+    assert(info(m, 0).state == ARG_INSTANCE_FAILED && info(m, 0).result == ARG_FAILED);
+    assert(info(m, 0).system_errno == ENOENT && info(m, 0).launch_errno == ENOENT && info(m, 0).launch_stage == 7);
+    fixture.records[0].system_errno = 0;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).system_errno == ENOENT);
+    review_finish(m);
+}
+
+static void test_deadline_errors(bool sample)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_stop_all(m) == ARG_OK);
+    fixture.sample_error = sample; fixture.replace = !sample; fixture.now += 11000;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(!info(m, 0).stop_pending && info(m, 0).system_errno == ETIMEDOUT);
+    assert(info(m, 0).error.system_errno == (sample ? EACCES : ESTALE));
+    assert(!arg_lifecycle_stop_all_status(m).pending && !arg_lifecycle_stop_all_status(m).all_programs_stopped);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK); /* New request, never permanent BUSY. */
+    fixture.sample_error = fixture.replace = false;
+    assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).pending);
+    review_finish(m);
+}
+
+static void test_publication_after_stop(bool all)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK); fixture.fail_after_stop = true;
+    assert((all ? arg_lifecycle_stop_all(m) : arg_lifecycle_stop(m, fixture.records[0].id)) == ARG_OK);
+    assert(info(m, 0).stop_pending && info(m, 0).stop_accepted);
+    ArgScopeSnapshot out;
+    assert(arg_lifecycle_scopes(m, &out) == ARG_UNAVAILABLE);
+    if (all) assert(arg_lifecycle_stop_all_status(m).pending);
+    fixture.fail_after_stop = false;
+    finish_child(0); fixture.inactive[0] = fixture.empty[0] = true;
+    if (all) { finish_child(1); fixture.inactive[1] = fixture.empty[1] = true; }
+    fail_allocation = true;
+    assert(arg_lifecycle_poll(m) == ARG_FAILED && info(m, 0).termination_confirmed);
+    if (all) assert(arg_lifecycle_stop_all_status(m).all_programs_stopped && arg_lifecycle_stop_all_status(m).completed == 2);
+    assert(arg_lifecycle_scopes(m, &out) == ARG_UNAVAILABLE);
+    review_finish(m);
 }
 
 int main(void)
@@ -257,6 +374,8 @@ int main(void)
     assert(info(m, 0).termination_confirmed && !fixture.stops[0] && scopes(m).count == 1);
     finish_child(1); fixture.inactive[1] = fixture.empty[1] = true;
     assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_destroy(m) == ARG_OK);
+    test_terminal_evidence(); test_deadline_errors(false); test_deadline_errors(true);
+    test_publication_after_stop(false); test_publication_after_stop(true);
     assert(kill(outside, 0) == 0); /* Unregistered child was neither signalled nor reaped. */
     close(outside_gate[1]); assert(waitpid(outside, &status, 0) == outside);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

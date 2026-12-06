@@ -1,8 +1,7 @@
 #ifndef ARG_LIFECYCLE_PROCESS_ADAPTER_H
 #define ARG_LIFECYCLE_PROCESS_ADAPTER_H
 
-/* Optional #17 integration header. Requires process_manager.h from PR #50;
- * base dev can build lifecycle_manager without including this adapter.
+/* #17 integration header. Requires the corrected PR #50 in dev 1b44e6f;
  * All objects stay on the existing serialized backend worker. */
 #include "process_manager.h"
 #include "lifecycle_manager.h"
@@ -25,7 +24,8 @@ static inline ArgResult arg_lifecycle_process_read(const void *context, size_t i
     ArgResult result = arg_process_get(context, index, &info);
     if (result != ARG_OK) return result;
     *out = (ArgLifecycleObservation){.id = info.id, .group = info.group, .state = info.state,
-        .result = info.result, .system_errno = info.system_errno, .child_pid = info.child_pid,
+        .result = info.result, .system_errno = info.system_errno, .launch_stage = info.stage,
+        .child_pid = info.child_pid,
         .child_start_time = info.child_start_time, .child_reaped = info.child_reaped,
         .child_wait_status = info.child_wait_status, .main_pid_confirmed = info.main_pid_confirmed,
         .main_pid = info.main_pid, .main_start_time = info.main_start_time,
@@ -33,6 +33,15 @@ static inline ArgResult arg_lifecycle_process_read(const void *context, size_t i
         .scope_generation = info.scope_generation, .scope_escaped = info.scope_escaped};
     memcpy(out->program, info.program, sizeof out->program);
     memcpy(out->profile, info.profile, sizeof out->profile);
+    /* Corrected #17 publishes CHILD terminal status for an observed main only
+     * after its retained pidfd proof, child reaping and scope occupancy checks.
+     * This is an owner contract, not a generic Exited -> main-exited mapping. */
+    out->main_exited = info.main_pid > 0 && info.main_start_time && info.child_reaped &&
+        info.stage == ARG_LAUNCH_CHILD &&
+        (info.state == ARG_INSTANCE_EXITED || info.state == ARG_INSTANCE_FAILED);
+    out->payload_not_started = !info.main_pid && info.child_reaped && !info.runner_exec_confirmed &&
+        info.state == ARG_INSTANCE_FAILED && info.system_errno &&
+        (info.stage == ARG_LAUNCH_SETSID || info.stage == ARG_LAUNCH_EXEC || info.stage == ARG_LAUNCH_IO);
     if (!out->scope.slice[0]) strcpy(out->scope.slice,
         info.group == ARG_GROUP_AGENT ? "arg-agent.slice" : "arg-app.slice");
     return ARG_OK;

@@ -17,6 +17,7 @@ typedef struct {
     ArgInstanceState state;
     ArgResult result;
     int system_errno;
+    unsigned launch_stage; /* #17 ArgLaunchStage, preserved as source metadata. */
     pid_t child_pid;
     uint64_t child_start_time;
     bool child_reaped;
@@ -24,6 +25,12 @@ typedef struct {
     bool main_pid_confirmed;
     pid_t main_pid;
     uint64_t main_start_time;
+    /* Explicit lifetime facts from the trusted launch owner, never inferred
+     * from an arbitrary terminal state or a failed PID lookup. main_exited
+     * refers to this exact nonzero PID/start time; payload_not_started requires
+     * a reaped pre-exec failure with no observed main. */
+    bool main_exited;
+    bool payload_not_started;
     bool scope_confirmed;
     ArgCgroupUnit scope;
     uint64_t scope_generation;
@@ -54,6 +61,9 @@ typedef struct {
     ArgResult result;
     ArgLifecycleStage stage;
     int system_errno;
+    ArgResult launch_result;
+    int launch_errno;
+    unsigned launch_stage;
     bool main_pid_confirmed;
     pid_t main_pid;
     uint64_t main_start_time;
@@ -93,7 +103,9 @@ ArgResult arg_lifecycle_find(const ArgLifecycleManager *manager, ArgInstanceId i
  * Duplicate pending requests return BUSY. Poll until completion or failure.
  * A 10-second observation deadline reports failure without assuming exit;
  * explicit retry revalidates everything. Calls may perform bounded D-Bus I/O
- * and MUST be queued from TUI submit/pump to the existing backend worker. */
+ * and MUST be queued from TUI submit/pump to the existing backend worker.
+ * Once accepted, Monitor allocation failure does not reject the operation:
+ * get/find and stop_all_status remain valid; scopes reports UNAVAILABLE. */
 ArgResult arg_lifecycle_stop(ArgLifecycleManager *manager, ArgInstanceId id);
 ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *manager);
 /* Latest accepted Stop All result, retained until the next accepted request.

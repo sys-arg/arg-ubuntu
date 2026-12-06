@@ -24,6 +24,7 @@ struct LifecycleEntry {
     ArgInstanceState terminal_state;
     bool seen, valid, foreign, escaped, have_scope, profile_pinned, batch;
     bool stop_failure;
+    bool main_exited;
     ArgInstanceState failure_state;
     ArgLifecycleStage failure_stage;
     ArgResult failure_result;
@@ -81,9 +82,13 @@ static void lm_stop_failure(LifecycleEntry *p, ArgInstanceState state,
 static void lm_timeout(LifecycleEntry *p, bool active)
 {
     p->info.stop_pending = false;
-    p->stop_error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = ETIMEDOUT};
-    strcpy(p->stop_error.message, "Stop completion not confirmed before observation deadline");
-    p->info.error = p->stop_error;
+    /* Preserve the last observation failure; the deadline itself is exposed
+     * as STOP/ETIMEDOUT even when Unit/sample validation returned early. */
+    if (p->info.error.result == ARG_CGROUP_OK) {
+        int number = p->info.system_errno ? p->info.system_errno : ETIMEDOUT;
+        p->info.error = (ArgCgroupError){.result = ARG_CGROUP_RETRY, .system_errno = number};
+        strcpy(p->info.error.message, "Stop completion not confirmed before observation deadline");
+    }
     lm_stop_failure(p, active ? ARG_INSTANCE_CLEANUP_FAILED : ARG_INSTANCE_UNKNOWN,
         ARG_FAILED, ARG_LIFECYCLE_STOP, ETIMEDOUT);
 }
@@ -109,6 +114,9 @@ static bool lm_valid(const ArgLifecycleObservation *s)
         (s->group != ARG_GROUP_AGENT && s->group != ARG_GROUP_APP)) return false;
     if ((strcmp(s->program, "codex") || s->group != ARG_GROUP_AGENT) &&
         (strcmp(s->program, "chrome") || s->group != ARG_GROUP_APP)) return false;
+    if ((s->main_exited && (s->main_pid <= 0 || !s->main_start_time)) ||
+        (s->payload_not_started && (s->main_pid || !s->child_reaped || s->state != ARG_INSTANCE_FAILED)))
+        return false;
     char name[256];
     snprintf(name, sizeof name, "arg-%s-%016llx%016llx.scope", s->program,
         (unsigned long long)s->id.words[0], (unsigned long long)s->id.words[1]);
@@ -117,7 +125,7 @@ static bool lm_valid(const ArgLifecycleObservation *s)
 
 /* Recheck a trusted main PID/start-time/UID and exact cgroup. Lookup errors
  * are not termination proof. pidfd remains tied to the original process. */
-static bool lm_main_identity(const ArgLifecycleObservation *s)
+static bool lm_main_identity(const ArgLifecycleObservation *s, bool require_membership)
 {
     if (s->main_pid <= 0 || !s->main_start_time) return false;
     char path[64], text[8192];
@@ -142,6 +150,7 @@ static bool lm_main_identity(const ArgLifecycleObservation *s)
         }
     }
     fclose(f); if (!owned) return false;
+    if (!require_membership) return true;
     snprintf(path, sizeof path, "/proc/%ld/cgroup", (long)s->main_pid);
     f = fopen(path, "re"); if (!f) return false;
     bool member = false;
@@ -153,14 +162,47 @@ static bool lm_main_identity(const ArgLifecycleObservation *s)
     return member;
 }
 
-static int lm_main_ended(const LifecycleEntry *p)
+static int lm_main_ended(LifecycleEntry *p)
 {
-    if (p->main_fd < 0) return p->last.child_reaped && !p->escaped &&
-        (p->last.state == ARG_INSTANCE_FAILED || p->last.state == ARG_INSTANCE_EXITED);
+    if (p->main_exited) return 1;
+    if (p->main_fd < 0) {
+        const ArgLifecycleObservation *s = &p->last;
+        bool explicit_exit = s->main_exited && s->main_pid == p->info.main_pid &&
+            s->main_start_time == p->info.main_start_time;
+        bool never_started = s->payload_not_started && !p->info.main_pid && s->child_reaped;
+        if (explicit_exit || never_started) p->main_exited = true;
+        return p->main_exited;
+    }
     struct pollfd fd = {.fd = p->main_fd, .events = POLLIN};
     int result = poll(&fd, 1, 0);
     if (result < 0 || (result && !(fd.revents & POLLIN))) return -1;
-    return result > 0;
+    if (result > 0) {
+        p->main_exited = true;
+        close(p->main_fd); p->main_fd = -1;
+    }
+    return p->main_exited;
+}
+
+static void lm_terminal(LifecycleEntry *p)
+{
+    p->info.state = p->terminal_state;
+    bool failed = p->terminal_state == ARG_INSTANCE_FAILED;
+    p->info.result = failed ? (p->info.launch_result == ARG_OK ? ARG_FAILED : p->info.launch_result) : ARG_OK;
+    p->info.stage = failed ? ARG_LIFECYCLE_TRACKER : ARG_LIFECYCLE_NONE;
+    p->info.system_errno = failed ? p->info.launch_errno : 0;
+}
+
+static void lm_cleanup(LifecycleEntry *p)
+{
+    if (!p->info.cleanup_complete) {
+        if (!p->profile_pinned || arg_state_profile_cleanup(p->profile) != ARG_OK) {
+            lm_error(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_CLEANUP, errno);
+            return;
+        }
+        p->info.cleanup_complete = true;
+        arg_state_profile_release(p->profile); p->profile = NULL;
+    }
+    lm_terminal(p);
 }
 
 static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
@@ -170,26 +212,24 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
     bool stop_failed = p->stop_failure;
     v->main_pid_confirmed = v->stop_available = v->owned_and_populated = false;
     if (v->termination_confirmed) {
-        if (arg_state_profile_cleanup(p->profile) == ARG_OK && p->profile_pinned) {
-            v->cleanup_complete = true;
-            if (v->state == ARG_INSTANCE_CLEANUP_FAILED) v->state = p->terminal_state;
-            v->result = ARG_OK; v->stage = ARG_LIFECYCLE_NONE; v->system_errno = 0;
-        } else lm_error(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_CLEANUP, errno);
+        lm_cleanup(p);
         return;
     }
     p->escaped |= s->scope_escaped;
-    if (s->main_pid_confirmed && !s->scope_escaped && lm_main_identity(s)) {
+    if (s->main_pid > 0 && s->main_start_time) {
+        v->main_pid = s->main_pid; v->main_start_time = s->main_start_time;
+    }
+    if (!p->main_exited && lm_main_identity(s, false)) {
         if (p->main_fd < 0) {
             int fd = (int)syscall(SYS_pidfd_open, s->main_pid, 0);
-            if (fd >= 0 && lm_main_identity(s)) p->main_fd = fd;
+            if (fd >= 0 && lm_main_identity(s, false)) p->main_fd = fd;
             else if (fd >= 0) close(fd);
         }
-        if (p->main_fd >= 0 && (!v->main_pid ||
-            (v->main_pid == s->main_pid && v->main_start_time == s->main_start_time))) {
-            v->main_pid = s->main_pid; v->main_start_time = s->main_start_time;
+        if (p->main_fd >= 0 && s->main_pid_confirmed && !s->scope_escaped && lm_main_identity(s, true)) {
             v->main_pid_confirmed = true; p->escaped = false;
         }
     }
+    if (lm_main_ended(p) == 1) p->escaped = false;
     ArgCgroupUnit current;
     ArgCgroupResult observed = arg_cgroup_observe(m->cgroup, v->scope.name, &current, &v->error);
     bool active = observed == ARG_CGROUP_OK && current.owned && !current.delegate;
@@ -198,6 +238,8 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
             (p->have_scope && (!lm_unit_equal(&v->scope, &current) ||
                               v->scope_generation != s->scope_generation))) {
             p->foreign = p->have_scope && !lm_unit_equal(&v->scope, &current);
+            v->error = (ArgCgroupError){.result = ARG_CGROUP_NOT_OWNED, .system_errno = ESTALE};
+            strcpy(v->error.message, "Observed scope identity changed");
             lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, ESTALE); return;
         }
         v->scope = current; v->scope_generation = s->scope_generation; p->have_scope = true;
@@ -222,9 +264,11 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
             if (v->stop_pending || stop_failed) v->error = p->stop_error;
             if (v->state == ARG_INSTANCE_RUNNING && !v->main_pid_confirmed)
                 lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_PID, EAGAIN);
+            if (v->state == ARG_INSTANCE_EXITED)
+                lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, EAGAIN);
             v->stop_available = !v->stop_pending && !p->escaped &&
                 (v->main_pid_confirmed || lm_main_ended(p) == 1 ||
-                 (s->state == ARG_INSTANCE_FAILED && !s->main_pid));
+                 s->payload_not_started);
         }
     } else if (observed == ARG_CGROUP_OK &&
         strcmp(current.active_state, "inactive") && strcmp(current.active_state, "failed")) {
@@ -234,40 +278,21 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
     } else if (observed != ARG_CGROUP_OK && observed != ARG_CGROUP_MISSING) {
         lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, v->error.system_errno);
     }
-    if (s->child_reaped && !p->escaped && lm_main_ended(p) == 1 &&
+    if (s->child_reaped && lm_main_ended(p) == 1 &&
         arg_cgroup_confirm_scope_end(m->cgroup, &v->scope, &v->error) == ARG_CGROUP_OK) {
         v->termination_confirmed = true; v->stop_pending = v->stop_available = false;
         p->stop_failure = false;
         v->main_pid_confirmed = v->owned_and_populated = false;
         v->state = s->state == ARG_INSTANCE_FAILED && !v->stop_accepted ? ARG_INSTANCE_FAILED : ARG_INSTANCE_EXITED;
         p->terminal_state = v->state;
-        v->result = ARG_OK; v->stage = ARG_LIFECYCLE_NONE; v->system_errno = 0;
-        if (p->profile_pinned && arg_state_profile_cleanup(p->profile) == ARG_OK) v->cleanup_complete = true;
-        else lm_error(p, ARG_INSTANCE_CLEANUP_FAILED, ARG_FAILED, ARG_LIFECYCLE_CLEANUP, errno);
+        lm_cleanup(p);
     } else if (!active && v->stage == ARG_LIFECYCLE_NONE) {
         lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, EAGAIN);
     }
-    if (v->stop_pending && (lm_clock() < 0 || lm_clock() >= p->deadline)) {
-        lm_timeout(p, active);
-    }
 }
 
-static ArgResult lm_publish(ArgLifecycleManager *m)
+static void lm_update_batch(ArgLifecycleManager *m)
 {
-    m->published = false;
-    if (m->count > SIZE_MAX / sizeof *m->scopes) return ARG_FAILED;
-    ArgScope *scopes = calloc(m->count ? m->count : 1, sizeof *scopes);
-    if (!scopes) return ARG_FAILED;
-    free(m->scopes); m->scopes = scopes; m->scope_count = 0;
-    for (LifecycleEntry *p = m->first; p; p = p->next) {
-        const ArgLifecycleInfo *v = &p->info;
-        if (v->termination_confirmed || p->foreign) continue;
-        scopes[m->scope_count++] = (ArgScope){.instance = v->id, .group = v->group, .state = v->state,
-            .main_pid_confirmed = v->main_pid_confirmed, .main_pid = v->main_pid,
-            .owned_and_populated = v->owned_and_populated,
-            .cgroup_path = v->owned_and_populated ? v->scope.control_group : NULL,
-            .scope_generation = v->scope_generation};
-    }
     if (m->batching) {
         m->all = (ArgLifecycleStopAll){.result = ARG_BUSY};
         for (LifecycleEntry *p = m->first; p; p = p->next) {
@@ -282,6 +307,25 @@ static ArgResult lm_publish(ArgLifecycleManager *m)
             m->all.all_programs_stopped = !m->all.failed && m->current;
             m->all.result = m->all.all_programs_stopped ? ARG_OK : ARG_FAILED;
         }
+    }
+}
+
+static ArgResult lm_publish(ArgLifecycleManager *m)
+{
+    lm_update_batch(m);
+    m->published = false;
+    if (m->count > SIZE_MAX / sizeof *m->scopes) return ARG_FAILED;
+    ArgScope *scopes = calloc(m->count ? m->count : 1, sizeof *scopes);
+    if (!scopes) return ARG_FAILED;
+    free(m->scopes); m->scopes = scopes; m->scope_count = 0;
+    for (LifecycleEntry *p = m->first; p; p = p->next) {
+        const ArgLifecycleInfo *v = &p->info;
+        if (v->termination_confirmed || p->foreign) continue;
+        scopes[m->scope_count++] = (ArgScope){.instance = v->id, .group = v->group, .state = v->state,
+            .main_pid_confirmed = v->main_pid_confirmed, .main_pid = v->main_pid,
+            .owned_and_populated = v->owned_and_populated,
+            .cgroup_path = v->owned_and_populated ? v->scope.control_group : NULL,
+            .scope_generation = v->scope_generation};
     }
     m->published = true;
     return ARG_OK;
@@ -331,6 +375,11 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *m)
             p->valid = false; result = ARG_UNAVAILABLE; continue;
         }
         p->seen = p->valid = true; p->last = s;
+        if (s.state == ARG_INSTANCE_FAILED && s.result != ARG_OK && !p->info.stop_accepted &&
+            p->info.launch_result == ARG_OK) {
+            p->info.launch_result = s.result; p->info.launch_errno = s.system_errno;
+            p->info.launch_stage = s.launch_stage;
+        }
         if (!p->profile_pinned && arg_state_profile_pin(s.id, s.profile, &p->profile) == ARG_OK)
             p->profile_pinned = true;
     }
@@ -339,10 +388,10 @@ ArgResult arg_lifecycle_poll(ArgLifecycleManager *m)
             result = ARG_UNAVAILABLE; p->info.owned_and_populated = false;
             if (!p->info.termination_confirmed)
                 lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_TRACKER, ESTALE);
-            if (p->info.stop_pending && (lm_clock() < 0 || lm_clock() >= p->deadline)) {
-                lm_timeout(p, false);
-            }
         } else lm_refresh(m, p);
+        int64_t now = lm_clock();
+        if (p->info.stop_pending && (now < 0 || now >= p->deadline))
+            lm_timeout(p, p->info.owned_and_populated);
     }
     m->current = result == ARG_OK;
     if (lm_publish(m) != ARG_OK) return ARG_FAILED;
@@ -383,7 +432,7 @@ static ArgResult lm_stop_one(ArgLifecycleManager *m, LifecycleEntry *p)
         lm_stop_failure(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, stage, number);
         return ARG_UNAVAILABLE;
     }
-    if (p->info.main_pid_confirmed && !lm_main_identity(&p->last)) {
+    if (p->info.main_pid_confirmed && !lm_main_identity(&p->last, true)) {
         p->info.error = (ArgCgroupError){.result = ARG_CGROUP_NOT_OWNED, .system_errno = ESTALE};
         strcpy(p->info.error.message, "Stop main PID identity or membership changed");
         p->info.stop_accepted = false;
@@ -413,7 +462,7 @@ ArgResult arg_lifecycle_stop(ArgLifecycleManager *m, ArgInstanceId id)
     LifecycleEntry *p = lm_find(m, id);
     if (!p) return ARG_UNAVAILABLE;
     ArgResult result = lm_stop_one(m, p);
-    if (lm_publish(m) != ARG_OK) return ARG_FAILED;
+    (void)lm_publish(m); /* Monitor publication cannot reject a sent request. */
     return result;
 }
 
@@ -429,7 +478,7 @@ ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *m)
         if (p->info.termination_confirmed) continue; /* Cleanup retried by poll. */
         lm_stop_one(m, p);
     }
-    if (lm_publish(m) != ARG_OK) return ARG_FAILED;
+    (void)lm_publish(m);
     return ARG_OK;
 }
 

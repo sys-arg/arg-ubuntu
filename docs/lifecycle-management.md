@@ -5,7 +5,7 @@
 - 담당 [Issue #21](https://github.com/sys-arg/arg-ubuntu/issues/21)의 최신 본문과 [최소 생명주기 연동 제안](https://github.com/sys-arg/arg-ubuntu/issues/21#issuecomment-7375986872)을 기준으로 구현한다.
 - 필수 선행 #10·#11은 GitHub에서 Closed·Completed 상태를 확인했다. 시작 기준은 `dev`의 `5a534bdbfa60bbd25b14bd7f391973a0f56d5173`이다.
 - [Issue #37의 합의](https://github.com/sys-arg/arg-ubuntu/issues/37#issuecomment-7302107570)와 적용된 [공용 상태](../include/arg_types.h), [Controller View](../include/controller_view.h), [Monitor 입력](../include/monitor.h)을 유지한다.
-- #17·#20은 병렬 연동 대상이다. 아직 dev에 없는 실행 구현을 이 브랜치에 복사하지 않는다. [PR #50](https://github.com/sys-arg/arg-ubuntu/pull/50)의 #17 헤더와 [PR #52](https://github.com/sys-arg/arg-ubuntu/pull/52)의 #20 구현을 별도 통합 디렉터리에서 조합해 검증한다.
+- 초기 VM 검증은 #17·#20을 별도 통합 디렉터리에서 조합했다. 리뷰 수정에서는 두 모듈이 병합된 dev `1b44e6f5568dc44b21171a4e68e4e19c36bd9591`을 반영했다. [PR #50](https://github.com/sys-arg/arg-ubuntu/pull/50)의 수정된 Process Manager와 [PR #52](https://github.com/sys-arg/arg-ubuntu/pull/52)의 App scope를 사용한다.
 - Keep Programs, 저장된 인스턴스 복원과 재실행 복구는 MVP 이후 범위다. 현재 메모리상의 인스턴스를 관리하며 복구 성공을 게시하지 않는다.
 
 ## 소유권과 호출 방식
@@ -14,7 +14,9 @@
 
 기존 Controller의 단일 백엔드 워커가 Registry, Cgroup Manager, Resource Controller, Process Manager 및 Lifecycle Manager를 직렬로 사용한다. 별도 스레드나 D-Bus Manager를 만들지 않는다. 직접 자식의 `waitpid()`는 #17의 `arg_process_poll()`만 담당한다. Lifecycle Manager는 pidfd로 실제 메인 종료를 관찰하며 자식을 회수하거나 PID에 신호를 보내지 않는다.
 
-[lifecycle_process_adapter.h](../include/lifecycle_process_adapter.h)는 #17의 `ArgProcessInfo`를 복사하는 선택 연동 헤더다. 사용하려면 PR #50의 `process_manager.h`·`session_manager.h`가 필요하다. 기본 dev 제품은 이 어댑터를 포함하지 않고도 빌드된다.
+[lifecycle_process_adapter.h](../include/lifecycle_process_adapter.h)는 #17의 `ArgProcessInfo`를 복사한다. 수정된 PR #50이 병합된 dev의 Process Manager가 필요하며 이전 미수정 #17에 연결하면 안 된다. 기본 제품은 어댑터를 포함하지 않고도 빌드되지만 Controller 연동에는 이 계약을 사용한다.
+
+일반 tracker의 Exited나 Failed 값은 메인 종료 증거가 아니다. `ArgLifecycleObservation.main_exited`는 같은 메인 PID/start time에 대한 실행 소유자의 명시적인 종료 증거이며, `payload_not_started`는 메인이 관측되지 않은 회수된 pre-exec 실패를 뜻한다. 어댑터는 수정된 #17이 자체 pidfd 종료를 확인한 CHILD 단계의 terminal 레코드, 또는 runner가 exec되지 못한 구조화된 실패만 이 사실로 변환한다. 테스트용 대체 source도 동일한 증거 책임을 지며 단순 상태값에서 임의로 증거를 만들면 안 된다.
 
 TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 기다리면 안 된다. 해당 작업은 기존 백엔드 워커에 전달한다.
 
@@ -44,17 +46,21 @@ TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 
 - Stop 사전 검증 실패와 오류 원인은 이후 상태 조회가 회복돼도 보존한다. 실제 종료가 확인되거나 새 Stop 요청이 수락된 뒤 해제한다.
 - Stop All은 현재 레코드에서 종료와 정리가 확인된 항목만 제외하고 대상을 다시 구성한다. 안전한 대상부터 처리하며 미확인·실패 대상이 하나라도 남으면 전체 성공을 게시하지 않는다.
 - Stop All 결과는 해당 요청의 결과다. Controller가 요청 ID와 연결하고, 이후 새 실행이 있었다면 다음 Exit에서 새 Stop All을 요청해야 한다. 진행 중에는 새 Run을 수락하지 않는다.
+- Unit 교체·scope 샘플 오류 등으로 관찰이 중단돼도 10초 기한을 적용한다. 만료 시 pending을 해제하고 Stop/`ETIMEDOUT`으로 기록하며 `error`에는 마지막 백엔드 오류를 보존한다.
+- 종료 요청 추적과 Monitor 스냅샷 생성은 분리한다. 요청 전송 뒤 스냅샷 할당이 실패해도 Stop의 수락 결과와 `get/find`·`stop_all_status` 추적은 유지한다. `arg_lifecycle_scopes()`가 `ARG_UNAVAILABLE`을 반환하므로 Controller는 Monitor 게시 오류를 별도로 처리한다. `poll()`이 스냅샷 오류를 반환해도 이미 수락한 요청을 취소한 것으로 해석하지 않는다.
 
 ## 종료 확인과 상태 의미
 
 `termination_confirmed`는 다음 조건을 함께 확인한 뒤 게시한다.
 
-1. 확인한 메인 pidfd의 종료 상태. 메인 PID가 확정되기 전에 실패한 실행은 실행 소유자의 실패·직접 자식 회수 사실을 함께 사용한다.
+1. 확인한 메인 pidfd의 종료 상태 또는 신뢰된 실행 소유자가 제공한 동일 메인의 명시적 종료 증거. 관측 메인이 없는 pre-exec 실패는 명시적인 미실행 증거와 자식 회수를 요구한다.
 2. 해당 직접 자식의 회수.
 3. 원래 ARG scope의 커널 점유와 PID 목록이 비었거나 디렉터리가 제거됨.
 4. Unit이 비활성이거나 제거됨. 제거는 명시적인 D-Bus `GetUnit`의 `NoSuchUnit` 응답으로 확인한다.
 
 커널 디렉터리 조회 실패를 Unit 제거로 해석하지 않는다. 조회 오류, 바뀐 PID/start time, 교체된 Unit, 확인되지 않은 이탈은 Unknown으로 남는다. 원래 인스턴스의 Unit을 다른 Unit으로 자동 대체하지 않는다.
+
+pidfd는 현재 cgroup 소속과 별개로 동일 메인의 수명을 관찰한다. 메인이 살아 있을 때의 이탈은 제어를 거부하는 근거지만, 그 메인의 실제 종료가 확인되면 재편입 없이 나머지 종료 조건을 검증한다. tracker의 Exited는 위 조건을 충족하기 전 Unknown으로 표시하며 Monitor 집계에서도 조기 제외하지 않는다.
 
 자연 종료, 실패 종료, 종료 진행, 정리 실패를 기존 Exited·Failed·Stopping·Cleanup Failed로 구분한다. PID 확인만 실패했을 때 기존 scope 세대를 유지하며, 소유·점유가 확인된 scope의 통계는 계속 제공한다. 불확실한 후보는 Monitor에서 Unavailable이 되도록 전달하고 외부·교체 Unit은 제외한다.
 
@@ -66,9 +72,11 @@ TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 
 
 프로필 정리가 끝나면 #17의 기존 session 해제가 빈 launch 디렉터리를 정리한다. Lifecycle Manager와 Process Manager의 정리가 완료되기 전에는 Controller 잠금을 해제하거나 종료 성공을 게시하면 안 된다.
 
+메인 종료를 확인한 pidfd는 종료 증거를 값으로 보존한 뒤 닫고, 정리가 완료되면 프로필·launch 디렉터리 FD도 해제한다. 이후 반복 poll은 FD를 다시 열지 않는다. 종료 이력과 최초 실행 실패의 `launch_result`·`launch_errno`·`launch_stage`는 유지하며, `launch_stage`는 #17 `ArgLaunchStage` 값이다. Failed 실행의 원인을 정리 성공으로 덮지 않는다.
+
 ## 현재 검증
 
-Ubuntu 24.04 ARM64 컨테이너의 일반 사용자, GCC 13에서 C11·`-Wall -Wextra -Werror`로 제품 빌드와 C 테스트 실행 파일 14개·PTY 테스트 24개를 확인했다. 관련 구현 변경 후 해당 C 테스트를 다시 실행했다.
+Ubuntu 24.04 ARM64 컨테이너의 일반 사용자, GCC 13에서 C11·`-Wall -Wextra -Werror`로 검증했다. 초기 구현의 C 14개·PTY 24개와 구분해, 최신 dev를 반영한 리뷰 수정본은 제품 클린 빌드·C 테스트 실행 파일 17개·PTY 테스트 24개 및 CLI·검증 도구 3개 빌드를 통과했다.
 
 - 실제 `fork`·pidfd와 지정된 소유자의 `waitpid`를 사용해 자연 종료, 선택 Stop, Stop All 실패·재시도, 중복 요청, 회수 전 좀비 상태, 외부 자식 보호와 메모리 할당 실패를 확인했다.
 - D-Bus fixture와 테스트용 cgroup 파일로 Unit 상태·InvocationID·커널 점유·조회 권한·타임아웃을 대조했다. 실제 커널 오류를 주입한 결과로 간주하지 않는다.
@@ -88,7 +96,21 @@ make -f tests/Makefile clean
 make -f tests/Makefile test CFLAGS='-std=c11 -Wall -Wextra -Werror'
 ```
 
+## 리뷰 수정 회귀
+
+2026-12-06 KST에 `d7ffe0a` 대상 Request Changes의 P2 4건과 P3 3건을 수정했다. 공개 조회/제어 함수는 유지하며, source의 종료 증거와 실패 진단 필드 및 수락 뒤 스냅샷 실패 계약을 보완했다.
+
+- [test_lifecycle_manager.c](../tests/test_lifecycle_manager.c): active Unit에서 tracker의 Exited 집계 제외 방지, pidfd 확보 거부와 살아 있는 메인·잘못된 tracker 상태, 늦은 명시적 종료 증거와 미실행 증거, 실행 실패 진단 보존을 확인했다.
+- 같은 테스트에서 Unit 교체와 샘플 거부 이후 11초 경과 시 pending 해제·마지막 오류 보존·새 Stop All 요청을 확인했다. Stop 전송 직후 및 종료 상태 갱신 시 `calloc()` 실패를 주입해 요청 수락·완료 추적과 스냅샷 Unavailable이 분리되는지 확인했다.
+- [test_lifecycle_process.c](../tests/test_lifecycle_process.c): dev의 실제 Process Manager·Session Manager와 어댑터를 연결했다. 실제 fork/exec·procfs·pidfd·지정된 `waitpid`를 사용하고 cgroup/Unit만 fixture로 제어한다. 이탈한 메인 생존 중 원래 scope 소멸, 재편입 없는 자연 종료, Lifecycle의 첫 관찰 전에 끝난 메인의 명시적 종료 증거, 실제 exec 실패, 재편입 뒤 선택 Stop과 정상 Agent 유지·Monitor scope 1개를 확인했다.
+- 선택 Stop 뒤 두 Manager의 메인 FD와 Lifecycle 프로필 FD가 해제돼 FD가 4개 감소함을 확인했다. 종료 기록과 다른 실행은 유지되며 테스트 종료 뒤 잔여 FD·자식이 없다. 재사용한 #17 fixture의 잘못된 소속은 App에만 적용해 정상 Agent 관찰과 분리했다.
+- [verify_lifecycle.c](../tests/verify_lifecycle.c)는 개별 재편입 실패를 해당 PID·단계·errno로 기록하고 다른 인스턴스의 관측을 계속한다. 전체 Process Manager poll 실패와 개별 복구 실패를 구분한다.
+
+Lifecycle 단위 및 Process/Lifecycle 결합 회귀의 ASan·UBSan·LeakSanitizer, Lifecycle·State·병합된 Cgroup Manager의 GCC `-fanalyzer -Werror`를 통과했다. 실제 GUI·라이브 systemd/cgroup 이동·종료 실측과 Controller–TUI 인수는 이 리뷰 수정본으로 재실행하지 않았다. 아래 VM 기록은 수정 전 고정 버전의 결과다.
+
 ## Ubuntu VM 실제 종료 검증
+
+이 절은 초기 PR `d7ffe0a` 시점의 고정 버전 결과이며, 위 리뷰 수정본의 새 VM 실측으로 간주하지 않는다.
 
 2026-12-05~06 KST에 Ubuntu 24.04.4 LTS ARM64 일반 사용자 세션, systemd 255·cgroup v2, Chrome 158.0.8127.107·Codex 0.174.0을 사용했다. 추가 패키지 설치 없이 인증된 전용 Xvfb `:121`에서 순차 실행했다.
 
