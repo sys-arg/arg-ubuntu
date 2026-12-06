@@ -91,11 +91,22 @@ int __wrap_wrefresh(WINDOW *window)
     getmaxyx(window, rows, columns);
     fprintf(stderr, "FRAME %d %d\n", rows, columns);
     for (int row = 0; row < rows; ++row) {
-        chtype head = mvwinch(window, row, 0);
-        fputc(PAIR_NUMBER(head) == 2 || (head & A_REVERSE) ? '>' : '|', stderr);
         for (int col = 0; col < columns; ++col)
             fputc(mvwinch(window, row, col) & A_CHARTEXT, stderr);
         fputc('\n', stderr);
+    }
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col + 1 < columns; ++col) {
+            chtype start = mvwinch(window, row, col);
+            if ((start & A_CHARTEXT) != '[')
+                continue;
+            chtype next = mvwinch(window, row, col + 1) & A_CHARTEXT;
+            if (next == '=' || next == '|') {
+                short foreground, background;
+                assert(pair_content(PAIR_NUMBER(start), &foreground, &background) == OK);
+                fprintf(stderr, "GAUGE %d %d %d\n", row, col, foreground);
+            }
+        }
     }
     fputs("END FRAME\n", stderr);
     wmove(window, y, x);
@@ -438,7 +449,8 @@ static ArgResult pump(void *context)
         break;
     case 'e':
         view->exit.request.state = ARG_REQUEST_PARTIAL;
-        view->exit.request.error = (ArgStatusError){ARG_FAILED, "One scope is still running"};
+        view->exit.request.error = (ArgStatusError){ARG_FAILED,
+            "One scope is still running\nCodex CLI: Lifecycle Stop (result 5, errno 110)"};
         fixture->instances[0].error = (ArgStatusError){ARG_FAILED, "Scope stop failed"};
         break;
     case 'c':

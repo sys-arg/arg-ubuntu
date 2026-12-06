@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "lifecycle_manager.h"
+#include "lifecycle_manager_internal.h"
 #include "state_manager.h"
 #include "cgroup_manager_internal.h"
 
@@ -23,7 +23,7 @@ struct LifecycleEntry {
     int main_fd;
     ArgInstanceState terminal_state;
     bool seen, valid, foreign, escaped, have_scope, profile_pinned, batch;
-    bool main_exited;
+    bool main_exited, batch_stop_attempt;
     int64_t deadline;
 };
 
@@ -301,6 +301,12 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
     }
 }
 
+static bool lm_batch_complete(const ArgLifecycleInfo *info)
+{
+    return info->termination_confirmed && info->cleanup_complete &&
+           (!info->stop.requested || info->stop.result == ARG_OK);
+}
+
 static void lm_update_batch(ArgLifecycleManager *m)
 {
     if (m->batching) {
@@ -308,8 +314,7 @@ static void lm_update_batch(ArgLifecycleManager *m)
         for (LifecycleEntry *p = m->first; p; p = p->next) {
             if (!p->batch) continue;
             ++m->all.targets;
-            if (p->info.termination_confirmed && p->info.cleanup_complete &&
-                (!p->info.stop.requested || p->info.stop.result == ARG_OK)) ++m->all.completed;
+            if (lm_batch_complete(&p->info)) ++m->all.completed;
             else if (p->info.stop_pending) m->all.pending = true;
             else ++m->all.failed;
         }
@@ -468,16 +473,25 @@ static ArgResult lm_stop_one(ArgLifecycleManager *m, LifecycleEntry *p)
     return ARG_OK;
 }
 
-ArgResult arg_lifecycle_stop(ArgLifecycleManager *m, ArgInstanceId id)
+ArgResult arg_lifecycle_stop_with_result(ArgLifecycleManager *m, ArgInstanceId id,
+                                        ArgLifecycleStopResult *attempt)
 {
+    if (attempt) *attempt = (ArgLifecycleStopResult){0};
     if (!m || !(id.words[0] || id.words[1])) return ARG_INVALID;
     if (m->batching) return ARG_BUSY;
     if (arg_lifecycle_poll(m) == ARG_FAILED) return ARG_FAILED;
     LifecycleEntry *p = lm_find(m, id);
     if (!p) return ARG_UNAVAILABLE;
+    bool new_attempt = !p->info.stop_pending && !p->info.termination_confirmed;
     ArgResult result = lm_stop_one(m, p);
+    if (attempt && new_attempt) *attempt = p->info.stop;
     (void)lm_publish(m); /* Monitor publication cannot reject a sent request. */
     return result;
+}
+
+ArgResult arg_lifecycle_stop(ArgLifecycleManager *m, ArgInstanceId id)
+{
+    return arg_lifecycle_stop_with_result(m, id, NULL);
 }
 
 ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *m)
@@ -488,9 +502,8 @@ ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *m)
     m->batching = true;
     for (LifecycleEntry *p = m->first; p; p = p->next) {
         p->batch = !(p->info.termination_confirmed && p->info.cleanup_complete);
-        if (!p->batch || p->info.stop_pending) continue;
-        if (p->info.termination_confirmed) continue; /* Cleanup retried by poll. */
-        lm_stop_one(m, p);
+        p->batch_stop_attempt = p->batch && !p->info.stop_pending && !p->info.termination_confirmed;
+        if (p->batch_stop_attempt) lm_stop_one(m, p);
     }
     (void)lm_publish(m);
     return ARG_OK;
@@ -499,6 +512,27 @@ ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *m)
 ArgLifecycleStopAll arg_lifecycle_stop_all_status(const ArgLifecycleManager *m)
 {
     return m ? m->all : (ArgLifecycleStopAll){.result = ARG_INVALID};
+}
+
+bool arg_lifecycle_stop_all_target(const ArgLifecycleManager *m, ArgInstanceId id,
+                                  bool *cleaned_up, ArgLifecycleStopResult *cause)
+{
+    if (!m || !cleaned_up || !cause || m->batching) return false;
+    const LifecycleEntry *p = lm_find(m, id);
+    if (!p || !p->batch) return false;
+
+    const ArgLifecycleInfo *info = &p->info;
+    *cause = (ArgLifecycleStopResult){0};
+    *cleaned_up = lm_batch_complete(info);
+    if (*cleaned_up) return true;
+    if (p->batch_stop_attempt && info->stop.requested &&
+        info->stop.result != ARG_OK && info->stop.result != ARG_BUSY)
+        *cause = info->stop;
+    else if (info->termination_confirmed && !info->cleanup_complete &&
+             info->stage == ARG_LIFECYCLE_CLEANUP && info->result != ARG_OK)
+        *cause = (ArgLifecycleStopResult){.result = info->result, .stage = info->stage,
+            .system_errno = info->system_errno};
+    return true;
 }
 
 ArgResult arg_lifecycle_scopes(const ArgLifecycleManager *m, ArgScopeSnapshot *out)

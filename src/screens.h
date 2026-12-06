@@ -2,6 +2,7 @@
 #define ARG_SCREENS_H
 
 #include "controller_view.h"
+#include "theme.h"
 
 typedef enum {
     SCREEN_MAIN, SCREEN_RUN, SCREEN_AGENT, SCREEN_APP, SCREEN_RUN_INSTALL,
@@ -72,7 +73,7 @@ typedef struct {
     ArgRequestId stop_id;
 
     size_t help_topic;
-    ScreenNav help_topic_nav[7];
+    ScreenNav help_topic_nav[8];
     ArgRequestId exit_id;
     ArgExitMode exit_mode;
 } Screens;
@@ -91,8 +92,10 @@ typedef struct {
     size_t capture_row;
     ScreenAnchor captured;
     ScreenAnchor anchor;
-    void (*draw)(void *context, size_t row, bool selected, bool description,
-                 const char *text, size_t bytes);
+    bool separate_menu;
+    void (*draw)(void *context, size_t row, ThemeColor color, const char *text, size_t bytes);
+    void (*draw_choice)(void *context, size_t index, bool selected,
+                        const char *label, const char *description);
     void *context;
 } ScreenView;
 
@@ -104,6 +107,7 @@ size_t screens_top(const Screens *ui, const ScreenView *view, size_t height);
 bool screen_enter(int key);
 void screens_open(Screens *ui, int menu);
 void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
-                 const ArgTuiController *controller, int key, size_t columns, size_t height);
+                 const ArgTuiController *controller, int key, size_t columns,
+                 size_t height, bool separate_menu);
 
 #endif

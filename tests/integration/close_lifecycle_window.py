@@ -59,6 +59,7 @@ for _ in range(50):
     root, parent, children, count = c.c_ulong(), c.c_ulong(), c.POINTER(c.c_ulong)(), c.c_uint()
     assert x.XQueryTree(d, x.XDefaultRootWindow(d), c.byref(root), c.byref(parent),
                         c.byref(children), c.byref(count))
+    visible = []
     for candidate in list(children[:count.value]):
         kind, fmt, items, remaining = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
         value = c.POINTER(c.c_ubyte)()
@@ -73,15 +74,15 @@ for _ in range(50):
         if not matched:
             continue
         view = subprocess.run(['xwininfo', '-id', str(candidate)], capture_output=True, text=True)
-        if view.returncode == 0 and 'about:blank' in view.stdout and 'Map State: IsViewable' in view.stdout:
-            print(view.stdout, flush=True)
-            window = candidate
-            break
+        if view.returncode == 0 and 'Map State: IsViewable' in view.stdout:
+            visible.append((candidate, view.stdout))
     x.XFree(children)
-    if window is not None:
+    if len(visible) == 1:
+        window, description = visible[0]
+        print(description, flush=True)
         break
     time.sleep(.1)
-assert window is not None, 'No window belongs to this verifier-owned Chrome PID'
+assert window is not None, 'Expected one visible window for this verifier-owned Chrome PID'
 
 
 class Data(c.Union):

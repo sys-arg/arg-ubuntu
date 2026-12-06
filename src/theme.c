@@ -2,35 +2,38 @@
 
 #include "theme.h"
 
-enum { NORMAL = 1, SELECTED, DESCRIPTION, SELECTED_DESCRIPTION };
-
-static int colors;
+static bool colors;
 
 void arg_theme_init(void)
 {
-    colors = has_colors() && start_color() == OK && COLOR_PAIRS > SELECTED_DESCRIPTION;
+    colors = has_colors() && start_color() == OK && COLOR_PAIRS > THEME_APP;
     if (colors) {
-        short background = COLOR_BLACK;
-        short selection = COLORS >= 256 ? 24 : COLOR_BLUE;
-        short gray = COLORS >= 256 ? 250 : COLOR_WHITE;
-        colors = init_pair(NORMAL, COLOR_WHITE, background) == OK &&
-                 init_pair(SELECTED, COLOR_WHITE, selection) == OK &&
-                 init_pair(DESCRIPTION, gray, background) == OK &&
-                 init_pair(SELECTED_DESCRIPTION, gray, selection) == OK;
+        bool extended = COLORS >= 256;
+        short background = extended ? 233 : COLOR_BLACK;
+        short selection = extended ? 237 : COLOR_BLUE;
+        colors = init_pair(THEME_NORMAL, extended ? 254 : COLOR_WHITE, background) == OK &&
+                 init_pair(THEME_DIM, extended ? 248 : COLOR_WHITE, background) == OK &&
+                 init_pair(THEME_TITLE, extended ? 189 : COLOR_CYAN, background) == OK &&
+                 init_pair(THEME_RULE, extended ? 239 : COLOR_BLUE, background) == OK &&
+                 init_pair(THEME_SELECTED, extended ? 255 : COLOR_WHITE, selection) == OK &&
+                 init_pair(THEME_SELECTED_DIM, extended ? 250 : COLOR_WHITE, selection) == OK &&
+                 init_pair(THEME_AGENT, extended ? 105 : COLOR_MAGENTA, background) == OK &&
+                 init_pair(THEME_APP, extended ? 72 : COLOR_GREEN, background) == OK;
     }
-    wbkgdset(stdscr, ' ' | (colors ? COLOR_PAIR(NORMAL) : A_NORMAL));
+    wbkgdset(stdscr, ' ' | (colors ? COLOR_PAIR(THEME_NORMAL) : A_NORMAL));
 }
 
-void arg_theme_row(int row, int columns, int selected)
+void arg_theme_use(ThemeColor color)
 {
-    attrset(colors ? COLOR_PAIR(selected ? SELECTED : NORMAL) :
-            (selected ? A_REVERSE : A_NORMAL));
-    mvhline(row, 0, ' ', columns);
-}
-
-void arg_theme_description(int selected)
-{
-    attrset(colors ? (COLOR_PAIR(selected ? SELECTED_DESCRIPTION : DESCRIPTION) |
-                     (COLORS >= 256 ? A_NORMAL : A_DIM)) :
-            (selected ? A_REVERSE : A_DIM));
+    if (colors) {
+        attrset(COLOR_PAIR(color) | (color == THEME_TITLE ? A_BOLD : A_NORMAL));
+        return;
+    }
+    switch (color) {
+    case THEME_SELECTED: attrset(A_REVERSE); break;
+    case THEME_SELECTED_DIM: attrset(A_REVERSE | A_DIM); break;
+    case THEME_TITLE: attrset(A_BOLD); break;
+    case THEME_DIM: case THEME_RULE: attrset(A_DIM); break;
+    default: attrset(A_NORMAL); break;
+    }
 }

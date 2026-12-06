@@ -15,11 +15,11 @@ const char *screens_exit_status(const Screens *ui, const ArgExitView *exit)
 {
     if (exit_waiting(ui, exit))
         return exit_mode(ui, exit) == ARG_EXIT_STOP_ALL ?
-               " / Exit pending (Stop All continues)" : " / Exit pending";
+               "Exit pending (Stop All continues)" : "Exit pending";
     if (exit->request.state == ARG_REQUEST_PARTIAL)
-        return " / Exit partially complete";
+        return "Exit partially complete";
     if (exit->request.state == ARG_REQUEST_FAILED)
-        return " / Exit failed";
+        return "Exit failed";
     return "";
 }
 
@@ -39,10 +39,11 @@ bool screens_exit_sync(Screens *ui, const ArgExitView *exit)
 void screens_exit_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
     const ArgExitView *exit = &snapshot->exit;
+    screen_line(view, "Active programs: %zu", screen_active_instances(snapshot));
     if (ui->page == SCREEN_EXIT_WAIT) {
         bool stop_all = exit_mode(ui, exit) == ARG_EXIT_STOP_ALL;
-        screen_choice(view, stop_all ? "Return to Main (Stop All continues)" :
-                     "Return to Main (Exit continues)");
+        screen_choice(view, "Return to Main",
+                      stop_all ? "Stop All continues" : "Exit continues");
         screen_request(view, "Exit request", &exit->request, ui->exit_id);
         if (stop_all) {
             screen_text(view, "Stop All continues if you return to Main.");
@@ -53,13 +54,15 @@ void screens_exit_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Screen
         }
         return;
     }
-    screen_choice(view, "Keep Programs");
-    screen_choice(view, "Stop All and Exit");
-    screen_choice(view, "Cancel");
+    screen_choice(view, "Keep Programs", "Requires Keep Programs support");
+    screen_choice(view, "Stop All and Exit", "Stop managed programs, then exit");
+    screen_choice(view, "Cancel", "Return to main menu");
     screen_request(view, "Exit request", &exit->request, ui->exit_id);
     if (exit->request.state == ARG_REQUEST_PARTIAL || exit->request.state == ARG_REQUEST_FAILED) {
         screen_text(view, "Choose an exit mode again to retry, or Cancel to return to Main.");
-        screens_stop_errors(snapshot, view);
+        screens_current_instance_errors(snapshot, view);
+    } else {
+        screen_text(view, "Save work before stopping programs.");
     }
 }
 

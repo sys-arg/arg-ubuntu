@@ -48,23 +48,29 @@ tests/.build/test_monitor: tests/.build/monitor.o tests/.build/metrics.o
 
 CONTROLLER_TEST_MODULES := controller cgroup_manager resource_controller policy_manager logger
 CONTROLLER_TEST_OBJECTS := $(CONTROLLER_TEST_MODULES:%=tests/.build/%.o)
+CONTROLLER_TUI_MODULES := tui layout menu theme screens screens_run screens_setup screens_weight \
+	screens_monitor screens_stop screens_exit help
+CONTROLLER_TUI_OBJECTS := $(CONTROLLER_TUI_MODULES:%=tests/.build/%.o)
 CONTROLLER_TEST_WRAPS := arg_state_io_open arg_state_io_close arg_state_lock \
 	arg_cgroup_open arg_cgroup_close arg_cgroup_observe arg_cgroup_sample arg_cgroup_confirm_absence \
 	arg_resource_create arg_resource_destroy arg_resource_apply arg_resource_prepare \
 	arg_resource_get arg_monitor_sample pthread_cond_wait pthread_cond_signal \
 	arg_registry_create arg_registry_destroy arg_registry_begin arg_registry_collect \
 	arg_registry_publish arg_registry_status arg_registry_current_view \
-	arg_registry_ready_path arg_registry_dependencies
-tests/.build/test_controller: $(CONTROLLER_TEST_OBJECTS) tests/.build/state_io.o \
+	arg_registry_ready_path arg_registry_dependencies arg_registry_find calloc clock_gettime
+tests/.build/test_controller: $(CONTROLLER_TEST_OBJECTS) $(CONTROLLER_TUI_OBJECTS) tests/.build/state_io.o \
 	tests/.build/monitor.o tests/.build/metrics.o tests/.build/application_registry.o
-tests/.build/test_controller: LDLIBS += -pthread $(shell pkg-config --libs libsystemd json-c) \
+tests/.build/test_controller: LDLIBS += -pthread $(shell pkg-config --libs libsystemd json-c ncursesw) \
 	$(CONTROLLER_TEST_WRAPS:%=-Wl,--wrap=%)
 $(CONTROLLER_TEST_OBJECTS): CPPFLAGS += $(shell pkg-config --cflags libsystemd) -pthread
 
-$(CONTROLLER_TEST_OBJECTS) tests/.build/metrics.o tests/.build/monitor.o: tests/.build/%.o: src/%.c tests/Makefile | tests/.build
+$(CONTROLLER_TUI_OBJECTS): CPPFLAGS += $(shell pkg-config --cflags ncursesw)
+test-pty: tests/.build/test_controller
+
+$(CONTROLLER_TEST_OBJECTS) $(CONTROLLER_TUI_OBJECTS) tests/.build/metrics.o tests/.build/monitor.o: tests/.build/%.o: src/%.c tests/Makefile | tests/.build
 	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) -MMD -MP -c $< -o $@
 
--include $(CONTROLLER_TEST_OBJECTS:.o=.d) tests/.build/metrics.d tests/.build/monitor.d
+-include $(CONTROLLER_TEST_OBJECTS:.o=.d) $(CONTROLLER_TUI_OBJECTS:.o=.d) tests/.build/metrics.d tests/.build/monitor.d
 
 tests/.build/test_state_io: tests/.build/state_io.o
 tests/.build/test_state_manager: tests/.build/state_manager.o
