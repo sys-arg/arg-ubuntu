@@ -14,6 +14,7 @@ import unittest
 from pty_tui_build import TUI_OBJECTS
 
 UP, DOWN, RIGHT = b"\x1bOA", b"\x1bOB", b"\x1bOC"
+LEFT = b"\x1bOD"
 HOME, END = b"\x1bOH", b"\x1bOF"
 ENTER, ESC, PAGE_DOWN = b"\r", b"\x1b", b"\x1b[6~"
 
@@ -104,11 +105,17 @@ class ScreensPtyTest(unittest.TestCase):
                 rows, columns = map(int, line.split()[1:])
                 cells = [self.receive(deadline) for _ in range(rows)]
                 self.assertNotIn(None, cells)
-                self.assertEqual(self.receive(deadline), "END FRAME")
+                gauges = []
+                line = self.receive(deadline)
+                while line and line.startswith("GAUGE "):
+                    gauges.append(tuple(map(int, line.split()[1:])))
+                    line = self.receive(deadline)
+                self.assertEqual(line, "END FRAME")
                 last = "\n".join(cells)
                 if (not until_input_idle and
                         (dimensions is None or dimensions == (rows, columns)) and
                         all(token in last for token in expected)):
+                    self.gauges = gauges
                     return last
             elif line:
                 self.fail(f"Unexpected fixture output: {line}")
@@ -307,14 +314,76 @@ class ScreensPtyTest(unittest.TestCase):
         self.press(ENTER, "> Weight to Agent", "Weight request: Succeeded")
         self.press(DOWN, "> Balanced")
         self.press(ENTER, "> Balanced", "Weight request: Succeeded")
-        self.press(DOWN + ENTER, "Draft: Agent 50% / App 50%")
-        self.press(RIGHT, "Draft: Agent 51% / App 49%")
-        for dimensions in [(10, 3), (40, 15), (30, 10), (80, 24)]:
-            self.resize(*dimensions, "Draft:")
+        self.press(DOWN + ENTER, "Draft: Agent 50% / App 50%", "> Apply")
+        self.press(RIGHT, "Draft: Agent 51% / App 49%", "> Apply")
+        self.resize(10, 3, "> Apply")
+        for dimensions in [(40, 15), (30, 10), (80, 24)]:
+            self.resize(*dimensions, "Draft: Agent 51% / App 49%", "> Apply")
         self.press(ESC, "CPU WEIGHT", "> Custom", "Desired: Custom (Agent 250 / App 250)")
-        self.press(ENTER, "Draft: Agent 50% / App 50%")
+        self.press(ENTER, "Draft: Agent 50% / App 50%", "> Apply")
         self.press(RIGHT + ENTER, "> Custom", "Weight request: Succeeded")
         self.assertEqual(self.requests, ["weight 1 0", "weight 2 0", "weight 0 0", "weight 3 51"])
+        self.expect_exit()
+
+    def assert_custom_gauge(self, frame, percent, row, choice):
+        lines = frame.splitlines()
+        ratio = f"Agent {percent}% / App {100 - percent}%"
+        self.assertEqual(lines[row - 1].strip(), ratio)
+        self.assertEqual(len(self.gauges), 1)
+        self.assertEqual(self.gauges[0], (row, 2, 105))
+        bar = lines[row].strip()
+        self.assertRegex(bar, r"^\[=*\|=*\]$")
+        self.assertEqual(bar.index("|"), 1 + (len(bar) - 3) * percent // 100)
+        self.assertIn(f"> {choice}", frame)
+        self.assertEqual(self.requests, [])
+        return bar
+
+    def test_custom_header_gauge_and_confirmation_keys(self):
+        self.start()
+        self.press(DOWN + ENTER, "> Weight to App")
+        full = self.press(DOWN * 3 + ENTER, "> Apply", "Draft: Agent 50%")
+        initial = self.assert_custom_gauge(full, 50, 5, "Apply")
+        self.assertIn("Left/Right: Adjust | Up/Down: Select | Enter: Confirm | Esc: Cancel", full)
+        self.assertIn("Desired: Custom (Agent 250 / App 250)", full)
+        self.assertIn("Verification: Pending", full)
+        self.assertIn("Agent applied: 100", full)
+        self.assertIn("App applied: 250", full)
+
+        right = self.press(RIGHT * 3, "Draft: Agent 53%", "> Apply")
+        edited = self.assert_custom_gauge(right, 53, 5, "Apply")
+        self.assertNotEqual(edited, initial)
+        down = self.press(DOWN, "> Cancel")
+        self.assertEqual(self.assert_custom_gauge(down, 53, 5, "Cancel"), edited)
+        self.assertIn("Desired: Custom (Agent 250 / App 250)", down)
+        self.assertIn("Agent applied: 100", down)
+        self.assertIn("App applied: 250", down)
+
+        self.resize(10, 3, "> Cancel")
+        compact = self.resize(48, 15, "> Cancel", "Agent 53% / App 47%")
+        self.assert_custom_gauge(compact, 53, 3, "Cancel")
+        short = self.resize(30, 10, "> Cancel", "Agent 53% / App 47%")
+        self.assert_custom_gauge(short, 53, 2, "Cancel")
+        self.resize(48, 15, "> Cancel", "Agent 53% / App 47%")
+        left = self.press(LEFT * 3, "Agent 50% / App 50%", "> Cancel")
+        self.assert_custom_gauge(left, 50, 3, "Cancel")
+        up = self.press(UP, "> Apply")
+        self.assert_custom_gauge(up, 50, 3, "Apply")
+        self.assert_custom_gauge(self.press(END, "> Apply"), 50, 3, "Apply")
+        self.press(DOWN + RIGHT, "> Cancel", "Agent 51% / App 49%")
+        cancelled = self.press(ENTER, "> Custom", "Agent 50% / App 50%")
+        self.assertNotIn("CUSTOM CPU WEIGHT", cancelled)
+        self.assertEqual(self.requests, [])
+
+        self.resize(80, 30, "> Custom")
+        self.press(ENTER + RIGHT + DOWN, "> Cancel", "Draft: Agent 51%")
+        self.press(ESC, "> Custom", "Agent 50% / App 50%")
+        self.assertEqual(self.requests, [])
+        self.press(ENTER, "Draft: Agent 50%", "> Apply")
+        home_ignored = self.press(DOWN + HOME + LEFT, "> Cancel", "Draft: Agent 49%")
+        self.assert_custom_gauge(home_ignored, 49, 5, "Cancel")
+        self.press(UP, "> Apply")
+        self.press(ENTER, "> Custom", "Weight request: Succeeded")
+        self.assertEqual(self.requests, ["weight 3 49"])
         self.expect_exit()
 
     def test_monitor_updates_without_keys_or_log_and_preserves_unavailable(self):

@@ -65,13 +65,8 @@ void screens_weight_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Scre
 
     if (ui->page == SCREEN_CUSTOM) {
         screen_line(view, "Draft: Agent %u%% / App %u%%", ui->draft_agent, 100 - ui->draft_agent);
-        if (view->separate_menu) {
-            char bar[101];
-            screen_ratio_bar(bar, (int)view->columns, ui->draft_agent);
-            screen_text(view, bar);
-            screen_choice(view, "Apply", "Enter to apply the draft CPU weights");
-            screen_choice(view, "Cancel", "Esc to return without applying");
-        }
+        screen_choice(view, "Apply", "Apply the draft CPU weights");
+        screen_choice(view, "Cancel", "Return without applying");
         screen_line(view, "Agent CPUWeight %u | App CPUWeight %u",
                     5 * ui->draft_agent, 5 * (100 - ui->draft_agent));
         screen_text(view, "Relative CPU priority under contention.");
@@ -129,24 +124,23 @@ void screens_weight_action(Screens *ui, const ArgTuiSnapshot *snapshot,
                            const ArgTuiController *ctl, int key)
 {
     if (ui->page == SCREEN_CUSTOM) {
-        if (key == 27) {
-            screen_open(ui, SCREEN_WEIGHT);
-        } else if (screen_enter(key)) {
-            if (apply(ui, snapshot, ctl, ARG_WEIGHT_CUSTOM, ui->draft_agent))
+        ScreenNav *nav = &ui->nav[SCREEN_CUSTOM];
+        if (key == 27 || screen_enter(key)) {
+            if (key == 27 || nav->choice != 0 || apply(ui, snapshot, ctl, ARG_WEIGHT_CUSTOM, ui->draft_agent))
                 screen_open(ui, SCREEN_WEIGHT);
-        } else if (key == KEY_UP || key == KEY_RIGHT) {
+            return;
+        }
+        if (key == KEY_RIGHT) {
             if (ui->draft_agent < 99)
                 ++ui->draft_agent;
-        } else if (key == KEY_DOWN || key == KEY_LEFT) {
+        } else if (key == KEY_LEFT) {
             if (ui->draft_agent > 1)
                 --ui->draft_agent;
         } else {
             return;
         }
-        if (!screen_enter(key))
-            ui->input_result = ARG_OK;
-        if (key == KEY_UP || key == KEY_RIGHT || key == KEY_DOWN || key == KEY_LEFT)
-            ui->nav[SCREEN_CUSTOM] = (ScreenNav){0};
+        ui->input_result = ARG_OK;
+        *nav = (ScreenNav){.choice = nav->choice};
         return;
     }
 

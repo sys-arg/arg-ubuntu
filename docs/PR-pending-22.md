@@ -116,6 +116,13 @@ Ubuntu 24.04.4 LTS·WSL2의 일반 사용자 환경에서 다음 검증을 수�
 - 격리 사본의 Controller·Lifecycle C 실행 파일 3개와 Controller·화면 PTY 21개에서 ASan·UBSan·LeakSanitizer 통과. 전체 회귀와 누수 검사는 승인된 일반 사용자 권한으로 실행했다.
 - #22와 #23 최신 본문 및 기준 브랜치 diff를 다시 대조했다. UI 변경은 Exit의 진단 본문에 한정되며 Theme·Layout·Menu·Monitor 화면, Controller View와 Lifecycle 공개 헤더의 diff는 비어 있다.
 
+## Chrome 시작 페이지와 Custom Weight
+
+- Chrome은 독립 프로필에서 `https://www.google.com/`을 연다. 실행 argv와 Chrome이 단일 문자열로 바꾼 명령행의 메인 PID 식별에 같은 URL을 사용한다. 런처 회귀는 URL, 프로필과 실행 플래그를 확인한다. GUI 인수 도구는 페이지 제목에 의존하지 않고 검증 전용 Chrome PID의 표시 중인 창이 하나일 때 그 창을 사용한다. [Process Manager](../src/process_manager.c) · [런처 회귀](../tests/test_program_launch.c) · [GUI 인수 도구](../tests/integration/close_lifecycle_window.py)
+- Custom Weight의 상단 보라색 게이지와 퍼센트는 편집 중인 비율을 표시한다. Left/Right로 비율을 조정하고 Up/Down으로 Apply 또는 Cancel을 선택한다. Enter는 선택을 실행하고 Esc는 변경을 취소한다. Apply가 기본 선택이며 Resize 후에도 편집 값과 선택이 유지된다. Desired와 Applied는 기존 Controller View를 읽는다. [Custom Weight](../src/screens_weight.c) · [헤더](../src/tui.c) · [PTY 회귀](../tests/test_pty_screens.py)
+- Chrome 런처와 Lifecycle 결합 테스트, 기본·C11 `-Werror` 클린 빌드, `./arg --help`, 변경 C 소스의 GCC `-fanalyzer`, 화면 PTY 17개의 ASan·UBSan 검증을 통과했다. GUI 인수 도구는 빌드와 Python 구문 검사를 통과했다. 실제 Chrome 페이지 로드와 창 닫기는 GUI 인수에서 확인한다.
+- 전체 재실행에서 C 17/17개와 Python PTY 28/28개를 통과했다. 첫 전체 회귀의 Lifecycle 프로필 정리 타임아웃은 원인을 확정하지 못했다. 같은 테스트는 단독 및 전체 재실행에서 모두 통과했다.
+
 ## 알려진 백엔드 결함
 
 | 잔여 결함 | 인수에 미치는 영향 |

@@ -256,6 +256,13 @@ static int fake_runner(int argc, char **argv)
     if (!strcmp(argv[first], "/usr/bin/xterm")) {
         assert(!strcmp(argv[first + 3], "-e"));
         first += 4;
+    } else {
+        assert(argc - first == 6);
+        assert(!strncmp(argv[first + 1], "--user-data-dir=/", sizeof "--user-data-dir=/" - 1));
+        assert(!strcmp(argv[first + 2], "--no-first-run"));
+        assert(!strcmp(argv[first + 3], "--no-default-browser-check"));
+        assert(!strcmp(argv[first + 4], "--new-window"));
+        assert(!strcmp(argv[first + 5], "https://www.google.com/"));
     }
     char *arguments[32];
     size_t count = 0;

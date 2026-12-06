@@ -372,8 +372,11 @@ void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
     if (enter && !height && !separate_menu)
         return;
     if (ui->page == SCREEN_CUSTOM) {
-        screens_weight_action(ui, snapshot, ctl, key);
-        if (key != KEY_PPAGE && key != KEY_NPAGE && key != KEY_HOME && key != KEY_END)
+        if (key == KEY_LEFT || key == KEY_RIGHT) {
+            screens_weight_action(ui, snapshot, ctl, key);
+            return;
+        }
+        if (key == KEY_HOME || key == KEY_END)
             return;
     }
     if (!back) {
@@ -404,7 +407,7 @@ void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
     case SCREEN_SETUP: case SCREEN_SETUP_SELECT: case SCREEN_SETUP_PROGRESS: case SCREEN_APPROVAL:
         screens_setup_action(ui, snapshot, ctl, back);
         break;
-    case SCREEN_WEIGHT:
+    case SCREEN_WEIGHT: case SCREEN_CUSTOM:
         screens_weight_action(ui, snapshot, ctl, key);
         break;
     case SCREEN_MONITOR: case SCREEN_ALL_GROUPS: case SCREEN_AGENT_GROUP: case SCREEN_APP_GROUP:

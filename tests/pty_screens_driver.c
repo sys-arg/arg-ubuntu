@@ -95,6 +95,19 @@ int __wrap_wrefresh(WINDOW *window)
             fputc(mvwinch(window, row, col) & A_CHARTEXT, stderr);
         fputc('\n', stderr);
     }
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col + 1 < columns; ++col) {
+            chtype start = mvwinch(window, row, col);
+            if ((start & A_CHARTEXT) != '[')
+                continue;
+            chtype next = mvwinch(window, row, col + 1) & A_CHARTEXT;
+            if (next == '=' || next == '|') {
+                short foreground, background;
+                assert(pair_content(PAIR_NUMBER(start), &foreground, &background) == OK);
+                fprintf(stderr, "GAUGE %d %d %d\n", row, col, foreground);
+            }
+        }
+    }
     fputs("END FRAME\n", stderr);
     wmove(window, y, x);
     return __real_wrefresh(window);

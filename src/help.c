@@ -11,7 +11,8 @@ static const struct {
     }},
     {"Weight", "Understand CPU allocation policies", {
         "Choose a preset or edit the Agent percentage in Custom. The App percentage is the remainder.",
-        "Arrows adjust the draft from 1% to 99%. Enter submits it and Esc discards it.",
+        "Left and Right adjust the draft from 1% to 99%. The header shows the draft ratio.",
+        "Up and Down choose Apply or Cancel. Enter confirms the choice. Esc discards the draft.",
         "Desired is the saved policy. Applied is the last verified kernel value for each group.",
     }},
     {"Monitor", "Understand group resource statistics", {
@@ -36,7 +37,7 @@ static const struct {
     }},
     {"Keyboard and Display", "Navigation and responsive layout", {
         "Arrow keys move the selection. Enter opens or confirms it. Esc goes back.",
-        "Page Up and Page Down scroll content. Home and End go to the first or last item.",
+        "Page Up and Page Down scroll content. Outside Custom Weight, Home and End jump to the first or last item.",
         "On the main menu, Page Up and Page Down scroll the Activity Log. The last log page follows new events.",
     }},
     {"About ARG", "Project and system information", {

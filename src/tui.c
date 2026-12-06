@@ -198,18 +198,22 @@ static void draw_header(const ArgLayout *layout, const Screens *screens,
         put(layout, 1, THEME_DIM, "Agent Resource Governor");
     if (snapshot) {
         const ArgPolicyWeightView *weight = &snapshot->weight;
+        bool editing = screens->page == SCREEN_CUSTOM;
+        bool short_editor = editing && layout->rows < 12;
         const char *policy = weight->desired_known ?
             screen_weight_name(weight->desired_selection.mode) : "Policy unknown";
-        snprintf(text, sizeof(text), "%s (%s) | Active Programs: %zu", policy,
-                 screen_weight_verification(weight->verification), screen_active_instances(snapshot));
-        put(layout, tall ? 3 : 1, THEME_NORMAL, text);
-
-        if (weight->desired_known && layout->rows >= 12) {
-            unsigned ratio = screen_agent_ratio(weight);
+        if (!short_editor) {
+            snprintf(text, sizeof(text), "%s (%s) | Active Programs: %zu", policy,
+                     screen_weight_verification(weight->verification), screen_active_instances(snapshot));
+            put(layout, tall ? 3 : 1, THEME_NORMAL, text);
+        }
+        if (editing || (weight->desired_known && layout->rows >= 12)) {
+            unsigned ratio = editing ? screens->draft_agent : screen_agent_ratio(weight);
+            int ratio_row = tall ? 4 : short_editor ? 1 : 2;
             snprintf(text, sizeof(text), "Agent %u%% / App %u%%", ratio, 100 - ratio);
-            put(layout, tall ? 4 : 2, THEME_DIM, text);
+            put(layout, ratio_row, THEME_DIM, text);
             screen_ratio_bar(bar, layout->width, ratio);
-            put(layout, tall ? 5 : 3, THEME_AGENT, bar);
+            put(layout, ratio_row + 1, THEME_AGENT, bar);
         }
         if (tall)
             put(layout, 6, THEME_NORMAL, screens_exit_status(screens, &snapshot->exit));
@@ -268,8 +272,14 @@ static ArgLayout draw_screen(int rows, int columns, const TuiState *state,
     ScreenView measured = {.columns = (size_t)layout.width, .separate_menu = !layout.minimal};
     if (feature) {
         screens_view(screens, snapshot, &measured);
-        if (measured.separate_menu)
+        if (measured.separate_menu) {
             layout = arg_layout_compute(rows, columns, measured.choices, measured.selected);
+            if (screens->page == SCREEN_CUSTOM && rows < 12) {
+                /* Keep the ratio and gauge above the divider in short terminals. */
+                layout.activity.row += 2;
+                layout.activity.height -= 2;
+            }
+        }
     } else if (!state->in_menu_detail) {
         layout = arg_layout_compute(rows, columns, MENU_COUNT, (size_t)state->selected);
     }
@@ -297,8 +307,12 @@ static ArgLayout draw_screen(int rows, int columns, const TuiState *state,
             TuiState tail = {.follow_log = true};
             draw_log(&layout, &tail, log, row, layout.activity.height - (int)measured.rows - 1);
         }
-        if (screens->page == SCREEN_CUSTOM)
-            footer = "Left/Right: Adjust | Enter: Apply | Esc: Cancel | PgUp/PgDn: Scroll";
+        if (screens->page == SCREEN_CUSTOM) {
+            static const char custom_footer[] =
+                "Left/Right: Adjust | Up/Down: Select | Enter: Confirm | Esc: Cancel";
+            footer = layout.width >= (int)sizeof(custom_footer) - 1 ? custom_footer :
+                "←→ Edit  ↑↓ Select  Enter OK  Esc Cancel";
+        }
     } else if (!state->in_menu_detail) {
         int row = layout.activity.row;
         if (!layout.minimal && layout.activity.height)
