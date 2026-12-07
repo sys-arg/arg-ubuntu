@@ -4,6 +4,8 @@
 
 [Issue #23](https://github.com/sys-arg/arg-ubuntu/issues/23)의 기능 정확성과 측정 가능 여부를 Ubuntu 24.04 일반 사용자 세션에서 확인한다. WSL2에서는 WSLg에서 실제 창을 확인한다. CPU Share 비교 실험, App 응답성, Agent 작업량, 유휴 CPU 활용 및 오버헤드 측정은 [#24](https://github.com/sys-arg/arg-ubuntu/issues/24)에서 수행한다. 같은 Linux 계정에서 인수 테스트와 성능 측정을 순차 실행한다. [#45 검증 범위](https://github.com/sys-arg/arg-ubuntu/issues/45) · [#46 MVP 범위](https://github.com/sys-arg/arg-ubuntu/issues/46)
 
+## 2026-12-03 단계별 검증 계획
+
 | 검증 시점 | 실행할 범위 |
 | --- | --- |
 | 사전 준비 | 환경 점검, 빈 Unit 인벤토리와 명시적으로 선택한 PID의 수집, 조회 오류 처리. 기존 C·PTY 및 PR 실측은 해당 검증 기록에서 참조한다. |
@@ -157,9 +159,11 @@ tests/integration/check_environment.sh
 
 하나의 세션에서 전 과정이 재현되고 동일 커밋과 환경을 [#24](https://github.com/sys-arg/arg-ubuntu/issues/24) 실측에 사용할 수 있으면 성공이다. `DEMO` 행에 실행 순서, 시작·종료 시각, 확인한 커밋, 창·scope·가중치·Monitor 및 종료 증거를 남긴다.
 
-## 결과 기록
+## 결과 판정 기준
 
 `PASS`는 실제 검증을 수행해 성공 기준을 충족한 경우, `FAIL`은 실제 수행에서 기준을 충족하지 못한 경우다. `BLOCKED`는 백엔드·환경이 준비되지 않은 경우, `NOT TESTED`는 아직 실제 수행하지 않은 경우, `DEFERRED`는 합의에 따라 MVP 이후로 연기한 경우다. 부분 진행은 행을 나눠 기록하고 각 실제 관측값의 실행 위치를 남긴다.
+
+## 사전 준비 기록
 
 | 항목 | 준비 시점의 제품 검증 상태 | 근거 또는 다음 확인 조건 |
 | --- | --- | --- |
@@ -179,8 +183,138 @@ tests/integration/check_environment.sh
 
 PR #49 리뷰 대응에서 최신 `dev`(`3340716fe1082f698357d6051c6af4fadcfc51aa`)를 커밋 없이 병합한 검증 대상의 클린 빌드, `./arg --help`, C 11개·PTY 24개를 다시 확인했다. WSL2의 두 D-Bus 조회 경로, 실제 X11 연결 및 시험 PID 조회도 확인했다. 제품 초기 화면과 통합 인수 항목은 위 표의 차단 조건을 따른다. 검증 대상과 실패 재현은 변경 기록에 있다. [PR #49 변경 기록](PR49.md)
 
-이후 각 실행의 결과는 다음 양식에 추가한다. 인증 정보와 개인 식별 정보를 가린 증거를 참조하고 제품 커밋은 빌드에 사용한 SHA를 적는다.
+## 결과 기록 양식
+
+각 실행의 결과는 다음 양식에 추가한다. 인증 정보와 개인 식별 정보를 가린 증거를 참조하고 제품 커밋은 빌드에 사용한 SHA를 적는다.
 
 ```text
 환경(일시·Ubuntu/커널·WSLg·CPU affinity·동시 실행 여부) | 제품 SHA | 테스트 ID와 사례 | 상태 | 실행 명령/키 순서·반환값 | 관측값과 증거(파일·시각) | 실패/차단/연기 이유
 ```
+
+## 최종 MVP 검증 환경과 기준 커밋
+
+2026-12-07 KST에 Ubuntu 24.04.4 LTS, WSL2/WSLg, Linux `6.18.58.1-microsoft-standard-WSL2`, x86_64, 일반 사용자 UID 1000 환경에서 검증했다. GCC 13.3.0, GNU Make 4.3, Python 3.12.3, systemd 255.4, cgroup v2를 사용했다. CPU affinity는 `0-15`였고 논리 CPU는 16개였다. Linux 쪽 xterm, Codex CLI 0.173.0과 Google Chrome을 사용했으며 사용자 D-Bus와 X11/XWayland 연결을 확인했다.
+
+환경 점검은 기존 transient Unit에 대한 수동 검토가 필요해 `1`을 반환했다. `arg.slice`, `arg-agent.slice`, `arg-app.slice`의 소유권과 빈 점유 상태를 확인하고 재사용했다. Controller lock 보유자와 같은 UID의 ARG 프로세스가 없음을 확인한 뒤 별도 XDG 시험 디렉터리에서 실행했다. 후속 Codex 실행에서는 `CODEX_HOME`도 분리했다. 초기 Codex 로그인 정보 격리와 전용 프로필의 전체 정리는 실제 증거가 부족하다. 환경과 종료 상태는 #23 작업에 사용자가 제공한 터미널 출력과 관측 기록에 근거한다.
+
+| 단계 | 커밋 | 실제 제품 증거와 자동 검증 보고 |
+| --- | --- | --- |
+| 초기 실제 통합 인수 | `aab460e601be3359e6ed03234bce669ea80db6f6` | 2026-12-07 00시대~01시대 KST에 Codex·Chrome 실행, scope, 정책, Monitor 및 생명주기 관측. 작성자 자동 검증 C 17/17, Python PTY 25/25. |
+| 데모 UI 이식 | `32636e5b589d7fc3faae99d79356ead52cde9e55` | 작성자 자동 검증 C 17/17, Python PTY 26/26. |
+| 최종 리뷰 결함 수정 및 제품 스모크 | `3977d220353d57fbea049178e87beb9efaddef0e` | 2026-12-07 01:53:38 KST 종료 후 실측 수집. 작성자 자동 검증 C 17/17, Python PTY 27/27. |
+| Chrome 시작 페이지와 Custom 개선 | `7a48daf4a13faddaf0768221a540aa69ce7c64a6` | 2026-12-07 02:09:54 KST 종료 후 실측 수집. 작성자 전체 재실행 C 17/17, Python PTY 28/28. |
+| `dev` 병합 | `1667fcc060f4b2cc597f73b61de9fe5fa3bce910` | PR #54가 2026-12-07 05:15:37 KST에 병합됐다. 최종 후보와의 Git diff가 비어 있고 트리 SHA가 일치한다. 검증 실행 시점의 SHA는 위 후보별 기록을 따른다. |
+
+실제 제품 증거는 사용자 제공 터미널 출력·관측 기록과 PR #54의 단계별 실측 요약을 사용했다. Codex 작성자 자동 검증의 명령과 결과는 #22 변경 기록에 있다. 해당 기록의 `남은 실제 인수` 절은 자동 검증 단계의 기록이다. BUILD의 자동 검증에는 의존성 점검, 기본 클린 빌드, C11 `-Wall -Wextra -Werror` 빌드와 `./arg --help`가 포함된다. C 숫자는 테스트 실행 파일 수다. Controller–ncurses PTY와 Process/Lifecycle 결합 회귀는 대체 백엔드를 사용한다. [PR #54](https://github.com/sys-arg/arg-ubuntu/pull/54) · [#22 통합 변경 기록](PR-pending-22.md)
+
+사전 준비 도구 결과와 모듈별 검증의 적용 범위는 각 변경 기록에 따른다. 특히 #20 검증 도구와 #21 독립 리뷰에서 관측한 Chrome 이탈·재편입은 해당 버전의 모듈 검증 증거다. 최종 통합 제품에서 이탈 후 재편입한 사례는 아래 CGROUP 행에 기록한 증거 범위를 따른다. [PR #49 준비](PR49.md) · [PR #50 실행](PR50.md) · [PR #52 scope 재편입](PR52.md) · [PR #53 생명주기](PR53.md)
+
+## 최종 MVP 실제 인수 판정
+
+아래 `PASS`의 범위는 개별 행에 적은 실제 제품 사례다. 자동 회귀는 실제 증거가 더 필요한 행에 참고로 표시했다. 커밋별 재현 절차는 위 BUILD~DEMO를 따른다.
+
+| 항목 | 판정 | 관측 결과 또는 남은 증거 |
+| --- | --- | --- |
+| BUILD · 실제 진입점 | PASS | 일반 사용자 `./arg`에서 초기 TUI 표시와 정상 종료 코드 `0`을 관측했다. 의존성·기본/엄격 빌드와 전체 회귀는 위 작성자 보고에 기록했다. |
+| UI · 기본 화면·입력 | PASS | Main과 Activity Log, Full/Compact 전환, Resize, 메뉴 이동, 실제 Run·Weight·Monitor·Stop·Exit 및 요청·종료 상태 표시를 확인했다. 이식한 데모 UI와 최종 Custom의 좌우 비율 조정, 상하 Apply/Cancel 선택, 게이지 반영을 스모크에서 확인했다. |
+| UI · 실제 Pending 중 입력 | NOT TESTED | 대기 중 입력·Resize는 Controller–ncurses PTY 회귀에 있다. 실제 제품에서 요청 Pending, 키 입력·Resize, 주기 측정이 중첩된 세부 시점 증거가 부족하다. |
+| REGISTRY · 발표 대상 탐색 | PASS | 초기 화면에 4/4 Ready가 표시됐다. Linux 쪽 Codex·Chrome을 탐색했고, Ready 표시와 실제 실행 후 Running을 각각 확인했다. 제품의 발표용 실제 실행 조합은 Codex와 Chrome이다. |
+| REGISTRY · 세부 판정·기본 실패 | NOT TESTED | Run 직전 최신 결과의 `Presence`·`Executable`·`Runtime`과 유효 경로를 각각 검증하고, 격리 환경에서 기본 실패 사유 및 이전 Ready 사용 차단까지 확인할 실제 기록이 부족하다. 탐색 재검증·실패 복구에 대한 Controller 자동 회귀가 있다. |
+| RUN · 실제 GUI 및 동시 실행 | PASS | Codex CLI가 별도 xterm에, Chrome이 별도 GUI 창에 표시됐고 두 프로그램의 동시 Running을 관측했다. 최종 시작 페이지는 Google 메인 페이지였다는 PR #54 스모크 보고가 있다. |
+| RUN · 독립 실행 환경·실제 실패 | NOT TESTED | XDG 분리와 후속 Codex의 `CODEX_HOME` 사용을 확인했다. 초기 로그인 정보 격리, Agent 입력 분리 및 Chrome 전용 프로필 검사의 전체 전후 증거와 격리 환경에서의 실제 실행 실패 전달을 확인할 기록이 부족하다. |
+| CGROUP · 실제 소속 | PASS | 초기 사례에서 systemd `ControlGroup`과 `/proc/<PID>/cgroup`을 대조해 Agent/App의 별도 관리 scope 및 하위 프로세스 소속을 확인했다. 대표 PID는 Codex main `99029`, xterm `99028`, Chrome main `99297`이며 Chrome `StartTimeTicksSinceBoot`는 `16845381`이다. |
+| CGROUP · 동일성·이탈·외부 비교 | NOT TESTED | 제품이 확인한 모든 PID/start time의 완전한 대조, 외부 비교 PID의 독립 소속 및 통합 제품의 실제 이탈 후 재편입 증거가 부족하다. Codex main 후속 조회 실패에서는 종료 여부를 확정할 수 없었다. |
+| WEIGHT · 프리셋·Custom 커널 적용 | PASS | 실행 중 프리셋과 Custom 정책 적용을 실제 커널 값으로 확인했다. 정책별 관측은 아래 표에 있고, 최종 후보의 65:35 값은 종료 후 수집에서 확인했다. |
+| WEIGHT · Apply 전·Cancel/Esc 경계 | NOT TESTED | PR #54 스모크는 Cancel 후 기존 정책 유지와 Apply 후 적용을 보고했다. PTY가 편집·취소 동작을 검증했다. Apply 전 편집과 Cancel/Esc 각각의 커널 전후 값 및 Pending 시각을 대조할 실제 기록은 부족하다. |
+| MONITOR · CPU·메모리·빈 그룹 | PASS | 초기 후보의 실제 scope `cpu.stat` 변화량, `memory.current`와 UI 집계를 대조했다. Unknown에서 점유 scope 측정을 유지했고 빈 그룹에서 집계가 제거되며 Share가 `Idle / N/A`로 표시됐다. |
+| MONITOR · 초기·조회 실패 상태 | NOT TESTED | 실제 첫 유효 샘플의 `Warm-up`과 격리된 조회 실패 시 `Unavailable` 전환에 대한 시점 증거가 부족하다. 마지막 Stop 뒤 Unavailable에서 회복하는 경로는 수정 후 자동 회귀에 있다. |
+| LIFE · 기본 자연 종료·선택 Stop·전체 종료 | PASS | Codex와 Chrome의 자연 종료, Chrome 선택 Stop과 다른 Codex의 Running 유지, Unknown Codex의 잔여 프로세스 정리, Stop All and Exit를 관측했다. 종료 후 개별 scope는 제거됐고 빈 그룹의 Monitor 집계가 사라졌다. |
+| LIFE · 회수·프로필·외부 보호 | NOT TESTED | 각 직접 자식의 회수, 전용 프로필 제거, 선택 Stop 전후 다른 인스턴스의 PID/start time 대조와 외부 비교 PID·검증 파일의 전후 보존 증거가 부족하다. 아래 두 잔여 결함의 최종 호스트 재현도 미확인이다. |
+| CONTROLLER · 기본 동작·중복 실행·초기화 실패 | PASS | TUI에 요청과 종료 상태가 표시됐다. 중복 실행을 차단했고, 실제 D-Bus 초기화 실패에서 오류와 종료 코드가 보고됐다. 정상·오류 종료의 터미널 복원, 잠금 해제와 프로세스 정리를 확인했다. |
+| CONTROLLER · Pending·세부 오류 경로 | NOT TESTED | 실제 Pending 중 입력·Resize·측정의 동시 유지와 일부 요청/조회 실패에서의 오류 전달, 성공 게시 방지 조건은 호스트 증거가 부족하다. 해당 집중 회귀는 대체 백엔드에서 수행됐다. |
+| DEMO · 핵심 경로 수행 | PASS | 실제 제품에서 Run, Weight, Monitor, 선택 Stop, 재실행과 Stop All and Exit를 수행했다. #24에서 사용할 통합 제품 버전을 확보했다. |
+| DEMO · 단일 세션의 전체 공식 절차 | NOT TESTED | 한 연속 세션에 시작·종료 시각, 두 창, PID/start time·scope, 커널 가중치, Monitor 및 종료·외부 보존 증거를 모두 연결한 기록이 부족하다. |
+
+UI가 한 차례 터미널 출력을 멈춘 상태에서 `Ctrl+Q`로 복구됐다. XON/XOFF가 원인일 가능성이 높으며, 원인과 Controller 관련 여부는 미확정이다.
+
+공개 계약에서 Ready는 최신 탐색 결과이며 Running은 검증된 메인 PID/start time과 실제 scope 소속을 요구한다. Controller의 요청 수락·진행·완료는 별도 상태다. Monitor는 Lifecycle이 제공한 확인된 관리 scope를 집계하므로 메인 PID가 Unknown이어도 소유·점유가 확인된 scope를 측정할 수 있다. 직접 자식의 회수 책임은 Process Manager에 있다. [Registry](../include/application_registry.h) · [Controller View](../include/controller_view.h) · [Process Manager](../include/process_manager.h) · [App Scope](../include/app_scope.h) · [Lifecycle](../include/lifecycle_manager.h) · [Monitor](../include/monitor.h)
+
+## WEIGHT 및 MONITOR 원시 관측값
+
+| 적용 정책 | Agent `cpu.weight` | App `cpu.weight` |
+| --- | ---: | ---: |
+| Balanced | 100 | 100 |
+| Weight to App | 100 | 400 |
+| Weight to Agent | 400 | 100 |
+| Custom 50:50 | 250 | 250 |
+| Custom 60:40 | 300 | 200 |
+| Custom 65:35 | 325 | 175 |
+
+Custom 65:35의 325/175는 최종 후보 종료 후 수집에서도 확인했다. 정책별 관측 출처는 사용자 제공 터미널 출력과 PR #54 실측 요약이다. [PR #54](https://github.com/sys-arg/arg-ubuntu/pull/54)
+
+초기 통합 후보 `aab460e`에서 약 3.06초 간격으로 읽은 대표 사례다. 양쪽 scope 메모리를 MiB로 환산한 값이 UI와 일치했다.
+
+| 관측·계산 항목 | Agent | App |
+| --- | ---: | ---: |
+| scope 메모리 | 1172.2 MiB | 933.1 MiB |
+| `cpu.stat usage_usec` 시작 → 끝 | `10481767` → `10481767` | `15838381` → `15840305` |
+| Δ`usage_usec` | 0 µs | 1924 µs |
+| 계산 CPU Usage | 0.0% | 약 0.063% |
+| CPU Usage UI 표시 | 0.0% | 0.1% |
+| 관측 CPU Share | 0% | 100% |
+
+커널 수집과 TUI의 샘플 구간은 정확히 일치하지 않았다. CPUWeight는 커널 정책값이고 CPU Share는 관측 구간의 CPU 사용량 비율이다. 이 대조는 #23 기능 정확성의 증거다. [#24 성능 측정](https://github.com/sys-arg/arg-ubuntu/issues/24)
+
+## LIFE 및 CONTROLLER 실제 관측
+
+- 2026-12-07 00:40:18 KST, Chrome 선택 Stop 전에 초기 후보의 Codex가 `Unknown`으로 전환됐다. Codex scope에는 PID `99209`와 `100577`이 남아 `populated=1`이었고 Monitor는 `0 running / 1 monitored`를 표시했다. 최초 Codex main 소멸 원인은 미확정이다.
+- 01:00경 KST, Unknown Codex에 선택 Stop을 요청했다. 완료 후 두 잔여 PID가 관측되지 않았고 Codex scope가 제거됐다. Agent·App·부모 slice 모두 `populated=0`이었고 Monitor는 `0 running / 0 monitored`, CPU Share는 `Idle / N/A`를 표시했다.
+- 중복 실행의 사용자 제공 출력은 `arg: Controller lock is already held by another ARG session.`과 `SECOND_ARG_EXIT=1`이었다. 첫 Controller PID `102544`가 유지됐다.
+- 존재하지 않는 시험용 Unix 소켓으로 `DBUS_SESSION_BUS_ADDRESS`를 지정한 실제 실행에서 `arg: Cannot initialize Cgroup Manager: No such file or directory (errno 2).`와 `ERROR_PATH_EXIT=1`을 관측했다. 터미널 설정의 전후 diff가 비어 있었고 ARG 프로세스와 Controller lock 보유자가 없었다. 정상 종료에서도 터미널 복원과 잠금 해제를 확인했다.
+
+## 최종 후보 종료 증거
+
+사용자 제공 터미널 출력의 HEAD는 `7a48daf4a13faddaf0768221a540aa69ce7c64a6`, `EvidenceUTC`는 `2026-12-06T17:09:54.082712965Z`였다. `ARG_EXIT=0`을 기록했고 ARG 프로세스와 개별 관리 scope가 없었다.
+
+| Unit | `cpu.weight` | `cgroup.events` | `cgroup.procs` |
+| --- | ---: | --- | --- |
+| `arg-agent.slice` | 325 | `populated=0` | 비어 있음 |
+| `arg-app.slice` | 175 | `populated=0` | 비어 있음 |
+| `arg.slice` | 미기록 | `populated=0` | 비어 있음 |
+
+기존 빈 slice 세 개는 유지했다. 프로세스 잔류 판정에는 점유, 프로세스 목록과 Unit 상태를 함께 사용했다. 부모 slice의 `memory.current` 잔여 계정값은 단독으로 프로세스 잔류를 판단할 근거가 부족하다. [PR #54 종료 요약](https://github.com/sys-arg/arg-ubuntu/pull/54)
+
+## 리뷰와 알려진 결함
+
+초기 후보 `aab460e` 대상 독립 리뷰는 Request Changes(P1 0건, P2 3건, P3 1건)였다. `3977d22`에서 아래 네 건을 수정했다. 작성자 보고에서 각 재현 테스트는 수정 전에 실패했고 수정 후 통과했다. PR #54의 GitHub 승인에는 재실행 결과가 첨부되지 않았고 최종 수정 SHA 대상 별도 독립 재리뷰는 미수행이다. [통합 변경 기록](PR-pending-22.md#최종-독립-리뷰-대응) · [PR #54 본문](https://github.com/sys-arg/arg-ubuntu/pull/54) · [PR #54 승인](https://github.com/sys-arg/arg-ubuntu/pull/54#pullrequestreview-6212935116)
+
+| 리뷰에서 재현된 문제 | 수정 후 작성자 회귀 |
+| --- | --- |
+| P2 · Exit 검증 실패 시 TUI까지 종료 | 검증 오류 표시, 입력·Resize 유지, 조건 복구 후 Exit 확인 |
+| P2 · Stop All 대상별 실패 사유 누락 | 현재 요청의 대상별 결과·실행 ID·errno 표시 확인 |
+| P2 · 마지막 Stop 후 Monitor 복구 실패 | 일시 조회 실패 뒤 빈 그룹과 `Idle / N/A` 복구 확인 |
+| P3 · 선택 Stop 즉시 거절 사유 누락 | 해당 요청의 실패 단계·errno 게시 확인 |
+
+| 사례 | 판정 | 증거와 영향 |
+| --- | --- | --- |
+| LIFE · 일부 Stop 기한 만료 후 `Stopping` 잔존 | FAIL | PR #53 독립 회귀에서 원래 Unit이 inactive/MISSING일 때 재현됐다. 최종 통합의 알려진 결함이며 실제 최종 호스트 재현은 `NOT TESTED`다. |
+| LIFE · 새 Stop All에 이전 선택 Stop 실패 혼입 | FAIL | PR #53 독립 회귀에서 새 배치 내 종료·정리가 끝나도 실패가 잘못 집계됐다. 최종 통합의 알려진 결함이며 실제 최종 호스트 재현은 `NOT TESTED`다. |
+| BUILD · 첫 전체 자동 회귀의 프로필 정리 테스트 | FAIL | Lifecycle 프로필 정리 테스트가 한 차례 타임아웃됐다. 원인은 미확정이다. 같은 사례의 단독 재실행과 전체 재실행은 통과했다. |
+
+위 `FAIL`의 재현 위치는 PR #53 독립 회귀 또는 PR #54 작성자 자동 회귀다. 기본 제품 종료 경로는 실제 인수 표의 해당 행을 따른다. [PR #53 독립 재리뷰](https://github.com/sys-arg/arg-ubuntu/pull/53#pullrequestreview-6211337433) · [PR #54 잔여 문제](https://github.com/sys-arg/arg-ubuntu/pull/54)
+
+## Issue #23 완료 조건과 #24 전달
+
+| #23 MVP 완료 조건 | 증거 범위 |
+| --- | --- |
+| 발표 대상 Agent·App의 실제 관리 그룹 실행 | Codex·Chrome의 창, 동시 Running과 실제 Agent/App scope를 확인했다. |
+| CPUWeight 변경과 Monitor 실측 대조 | 정책별 `cpu.weight`와 Monitor의 실제 CPU·메모리 카운터 대조를 각각 확인했다. |
+| 기본 실행·종료 및 Controller–TUI 재현 | 기본 조작과 핵심 종료 경로를 확인했다. 공식 DEMO 전체를 한 세션에서 입증할 증거는 부족하다. |
+| #24 실제 성능 측정용 환경 확보 | WSLg 일반 사용자 환경과 측정에 사용할 통합 제품을 확보했다. 제품 기준은 `1667fcc060f4b2cc597f73b61de9fe5fa3bce910`이다. |
+| 환경·절차·실제 결과·증거 기록 및 잔여 항목 구분 | 재현 절차와 준비 기록을 보존했고, 후보별 실제 인수와 자동 검증 및 실패·미검증·후속 항목을 기록했다. |
+
+핵심 기능과 측정 환경의 증거는 확보했다. #23 전체 인수를 확인하려면 최신 Registry의 기본 실패와 실제 Run 실패 전달, 실행 환경 격리와 PID/start time 대조, 실제 Pending·상태 갱신, 각 종료 방식의 직접 자식 회수·전용 프로필 정리·외부 PID 및 파일 보존, 단일 세션 DEMO의 증거가 추가로 필요하다. 발표 App이 scope를 이탈하면 재편입과 실제 소속도 확인해야 한다. [Issue #23](https://github.com/sys-arg/arg-ubuntu/issues/23) · [Issue #46](https://github.com/sys-arg/arg-ubuntu/issues/46)
+
+`DEFERRED` 항목은 자동 설치와 복잡한 설치 승인·인증·재시도·부분 완료, 지원 프로그램 전체 조합, Keep Programs 및 재실행 복구, 복잡한 예외 조건과 추가 GUI 환경이다. [Issue #45 검증 범위](https://github.com/sys-arg/arg-ubuntu/issues/45#issuecomment-7350317531) · [Issue #46 후속 범위](https://github.com/sys-arg/arg-ubuntu/issues/46)
+
+통합 제품은 #24 담당 B에게 전달할 수 있다. CPU 경합, App 평균/P95 응답 지연, Agent 처리량, 유휴 CPU 활용과 Controller 오버헤드의 벤치마크 도구·실측은 #24에서 다룬다. 같은 Linux 계정의 실제 인수와 성능 실험은 순차 실행한다. [Issue #24](https://github.com/sys-arg/arg-ubuntu/issues/24)
