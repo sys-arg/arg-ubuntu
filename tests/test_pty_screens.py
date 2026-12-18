@@ -184,6 +184,21 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(self.requests, ["one codex resume=1", "run chrome"])
         self.expect_exit()
 
+    def test_run_diagnostics_preserve_presence_and_explain_gui(self):
+        self.start("run-diagnostics")
+        self.press(ENTER + ENTER, "SELECT AN AGENT", "Codex CLI: Installed / Not ready",
+                   "Detected executable: /fixture/codex", "DISPLAY is unset", "GUI terminal",
+                   "Installation unknown", "Run unsupported")
+        self.press(ENTER, "Request: Unavailable")
+        self.assertEqual(self.requests, [])
+        self.resize(48, 20, "SELECT AN AGENT", "> Codex CLI")
+        self.resize(100, 36, "Detected executable: /fixture/codex", "GUI terminal")
+        self.press(ESC + DOWN + ENTER, "SELECT AN APPLICATION", "MVP Run supports",
+                   "Visual Studio Code: Not installed (Run unsupported)")
+        self.press(ENTER, "Run request: Succeeded")
+        self.assertEqual(self.requests, ["run chrome"])
+        self.expect_exit()
+
     def test_run_after_install_and_run_releases_reserved_request(self):
         self.start()
         self.press(ENTER + DOWN + ENTER, "SELECT AN APPLICATION", "> Google Chrome")

@@ -898,6 +898,54 @@ static void test_discovery(void)
     end_fixture();
 }
 
+static void test_run_diagnostics(void)
+{
+    ArgStateIo *io = start_fixture();
+    ArgRegistry *registry = new_registry();
+    char executable[PATH_MAX], name[PATH_MAX], system[PATH_MAX];
+    path(executable, home, ".codex/packages/standalone/current/codex");
+    codex_fixture(executable, 0700); /* Official fallback, outside captured PATH. */
+    install_dependencies(); install_probes();
+    refresh(registry, io, ARG_OK);
+    const ArgRegistryProgram *program = get(registry, "codex");
+    assert(program->source == ARG_REGISTRY_SOURCE_OFFICIAL);
+    assert(program->view.presence == ARG_PROGRAM_PRESENT && program->view.executable == ARG_CHECK_PASSED);
+    assert(program->view.runtime == ARG_CHECK_FAILED && program->reason == ARG_REGISTRY_GUI_UNAVAILABLE);
+    assert(strstr(program->view.detail, "DISPLAY is unset") && strstr(program->view.detail, "GUI terminal"));
+    assert(strstr(program->view.detail, "Detected executable: ") && strstr(program->view.detail, executable));
+    assert(get(registry, "claude")->view.presence == ARG_PROGRAM_ABSENT);
+    assert(!strstr(get(registry, "claude")->view.detail, "Detected executable:"));
+    const char *verified = NULL;
+    assert(arg_registry_verified_path(registry, "codex", &verified) == ARG_OK && !strcmp(verified, executable));
+    assert(arg_registry_ready_path(registry, "codex", &verified) == ARG_UNAVAILABLE && !verified);
+
+    env("DISPLAY", "reject"); refresh(registry, io, ARG_OK);
+    assert(strstr(get(registry, "codex")->view.detail, "X11 connection failed"));
+    assert(!strstr(get(registry, "codex")->view.detail, "DISPLAY is unset"));
+    env("DISPLAY", "pass"); refresh(registry, io, ARG_OK);
+    assert(arg_registry_ready_path(registry, "codex", &verified) == ARG_OK && !strcmp(verified, executable));
+    assert(strstr(get(registry, "codex")->view.detail, executable));
+    assert(!strstr(get(registry, "codex")->view.detail, "failed"));
+
+    path(name, sys, "usr/bin/xdpyinfo"); assert(unlink(name) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(get(registry, "codex")->view.runtime == ARG_CHECK_UNKNOWN);
+    assert(strstr(get(registry, "codex")->view.detail, "/usr/bin/xdpyinfo is missing"));
+    link_at(name, self); /* Restore only the removed X11 probe. */
+    path(name, first, "xterm"); path(system, sys, "usr/bin/xterm");
+    assert(unlink(name) == 0 && unlink(system) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(get(registry, "codex")->view.presence == ARG_PROGRAM_PRESENT);
+    assert(get(registry, "codex")->view.runtime == ARG_CHECK_FAILED);
+    assert(strstr(get(registry, "codex")->view.detail, "xterm is not installed"));
+    assert(strstr(get(registry, "codex")->view.detail, "install xterm"));
+    tool_fixture(name); assert(chmod(name, 0600) == 0);
+    refresh(registry, io, ARG_OK);
+    assert(strstr(get(registry, "codex")->view.detail, "xterm is installed but unusable"));
+    assert(!strstr(get(registry, "codex")->view.detail, "must-not-reach-probe"));
+    arg_registry_destroy(registry); arg_state_io_close(io); end_fixture();
+}
+
 static void test_vscode_product_metadata(void)
 {
     ArgStateIo *io = start_fixture();
@@ -1466,6 +1514,13 @@ static void test_runtime(void)
     env("DISPLAY", "reject");
     refresh(registry, io, ARG_OK);
     assert(get(registry, "vscode")->reason == ARG_REGISTRY_GUI_UNAVAILABLE);
+    assert(strstr(get(registry, "vscode")->view.detail, "X11 connection failed"));
+    env("DISPLAY", NULL);
+    refresh(registry, io, ARG_OK);
+    assert(strstr(get(registry, "vscode")->view.detail, "Wayland connection failed"));
+    env("WAYLAND_DISPLAY", NULL);
+    refresh(registry, io, ARG_OK);
+    assert(strstr(get(registry, "vscode")->view.detail, "No GUI display is configured"));
     env("DISPLAY", "pass");
     path(swap_target, directory, "code");
     path(swap_from, directory, "node-probe-replacement");
@@ -2508,6 +2563,7 @@ int main(int argc, char **argv)
     self[n] = '\0';
     fixture_mode = true;
     test_discovery();
+    test_run_diagnostics();
     test_vscode_product_metadata();
     test_bad_candidates();
     test_managed();
