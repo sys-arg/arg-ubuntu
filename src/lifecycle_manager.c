@@ -23,8 +23,9 @@ struct LifecycleEntry {
     int main_fd;
     ArgInstanceState terminal_state;
     bool seen, valid, foreign, escaped, have_scope, profile_pinned, batch;
-    bool main_exited, batch_stop_attempt;
-    int64_t deadline;
+    bool main_exited, batch_stop_attempt, batch_cleanup;
+    ArgLifecycleStopResult batch_cleanup_result;
+    int64_t deadline, batch_cleanup_deadline;
 };
 
 struct ArgLifecycleManager {
@@ -89,6 +90,26 @@ static void lm_stop_deadline(LifecycleEntry *p)
     }
     p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_FAILED,
         .stage = ARG_LIFECYCLE_STOP, .system_errno = ETIMEDOUT, .error = error};
+}
+
+/* A new batch can retry cleanup after a previous selected Stop failed.
+ * Keep that Stop history intact and bound this batch's cleanup separately. */
+static void lm_batch_cleanup_update(LifecycleEntry *p)
+{
+    if (!p->batch_cleanup || p->batch_cleanup_result.result != ARG_BUSY) return;
+    int64_t now = lm_clock();
+    if (now < 0 || now >= p->batch_cleanup_deadline) {
+        ArgCgroupError error = p->info.error;
+        if (error.result == ARG_CGROUP_OK) {
+            error = (ArgCgroupError){.result = ARG_CGROUP_RETRY,
+                .system_errno = p->info.system_errno ? p->info.system_errno : ETIMEDOUT};
+            strcpy(error.message, "Stop All cleanup not confirmed before observation deadline");
+        }
+        p->batch_cleanup_result = (ArgLifecycleStopResult){.result = ARG_FAILED,
+            .stage = ARG_LIFECYCLE_STOP, .system_errno = ETIMEDOUT, .error = error};
+    } else if (p->info.termination_confirmed && p->info.cleanup_complete) {
+        p->batch_cleanup_result = (ArgLifecycleStopResult){.result = ARG_OK};
+    }
 }
 
 static bool lm_unit_equal(const ArgCgroupUnit *a, const ArgCgroupUnit *b)
@@ -195,6 +216,7 @@ static void lm_terminal(LifecycleEntry *p)
 
 static void lm_cleanup(LifecycleEntry *p)
 {
+    lm_batch_cleanup_update(p);
     lm_stop_deadline(p);
     if (!p->info.cleanup_complete) {
         if (!p->profile_pinned || arg_state_profile_cleanup(p->profile) != ARG_OK) {
@@ -212,6 +234,7 @@ static void lm_cleanup(LifecycleEntry *p)
         arg_state_profile_release(p->profile); p->profile = NULL;
     }
     lm_stop_deadline(p); /* Cleanup I/O may itself cross the observation deadline. */
+    lm_batch_cleanup_update(p);
     p->info.stop_pending = false;
     if (p->info.stop.requested && p->info.stop.result == ARG_BUSY)
         p->info.stop = (ArgLifecycleStopResult){.requested = true, .result = ARG_OK};
@@ -296,15 +319,19 @@ static void lm_refresh(ArgLifecycleManager *m, LifecycleEntry *p)
         v->state = s->state == ARG_INSTANCE_FAILED && !v->stop_accepted ? ARG_INSTANCE_FAILED : ARG_INSTANCE_EXITED;
         p->terminal_state = v->state;
         lm_cleanup(p);
-    } else if (!active && v->stage == ARG_LIFECYCLE_NONE) {
-        lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, EAGAIN);
+    } else if (!active) {
+        lm_stop_deadline(p); /* Unit observation can itself cross the deadline. */
+        if (v->stage == ARG_LIFECYCLE_NONE ||
+            (v->stage == ARG_LIFECYCLE_STOP && !v->stop_pending))
+            lm_error(p, ARG_INSTANCE_UNKNOWN, ARG_UNAVAILABLE, ARG_LIFECYCLE_SCOPE, EAGAIN);
     }
 }
 
-static bool lm_batch_complete(const ArgLifecycleInfo *info)
+static bool lm_batch_complete(const LifecycleEntry *p)
 {
-    return info->termination_confirmed && info->cleanup_complete &&
-           (!info->stop.requested || info->stop.result == ARG_OK);
+    return p->info.termination_confirmed && p->info.cleanup_complete &&
+           (p->batch_cleanup ? p->batch_cleanup_result.result == ARG_OK :
+            !p->info.stop.requested || p->info.stop.result == ARG_OK);
 }
 
 static void lm_update_batch(ArgLifecycleManager *m)
@@ -314,8 +341,10 @@ static void lm_update_batch(ArgLifecycleManager *m)
         for (LifecycleEntry *p = m->first; p; p = p->next) {
             if (!p->batch) continue;
             ++m->all.targets;
-            if (lm_batch_complete(&p->info)) ++m->all.completed;
-            else if (p->info.stop_pending) m->all.pending = true;
+            lm_batch_cleanup_update(p);
+            if (lm_batch_complete(p)) ++m->all.completed;
+            else if (p->batch_cleanup ? p->batch_cleanup_result.result == ARG_BUSY :
+                     p->info.stop_pending) m->all.pending = true;
             else ++m->all.failed;
         }
         if (!m->all.pending) {
@@ -499,9 +528,15 @@ ArgResult arg_lifecycle_stop_all(ArgLifecycleManager *m)
     if (!m) return ARG_INVALID;
     if (m->batching) return ARG_BUSY;
     if (arg_lifecycle_poll(m) == ARG_FAILED) return ARG_FAILED;
+    int64_t now = lm_clock();
+    if (now < 0) return ARG_FAILED;
     m->batching = true;
     for (LifecycleEntry *p = m->first; p; p = p->next) {
         p->batch = !(p->info.termination_confirmed && p->info.cleanup_complete);
+        p->batch_cleanup = p->batch && p->info.termination_confirmed;
+        p->batch_cleanup_deadline = now + 10000;
+        p->batch_cleanup_result = (ArgLifecycleStopResult){.result = ARG_BUSY,
+            .stage = ARG_LIFECYCLE_CLEANUP};
         p->batch_stop_attempt = p->batch && !p->info.stop_pending && !p->info.termination_confirmed;
         if (p->batch_stop_attempt) lm_stop_one(m, p);
     }
@@ -523,8 +558,12 @@ bool arg_lifecycle_stop_all_target(const ArgLifecycleManager *m, ArgInstanceId i
 
     const ArgLifecycleInfo *info = &p->info;
     *cause = (ArgLifecycleStopResult){0};
-    *cleaned_up = lm_batch_complete(info);
+    *cleaned_up = lm_batch_complete(p);
     if (*cleaned_up) return true;
+    if (p->batch_cleanup) {
+        *cause = p->batch_cleanup_result;
+        return true;
+    }
     if (p->batch_stop_attempt && info->stop.requested &&
         info->stop.result != ARG_OK && info->stop.result != ARG_BUSY)
         *cause = info->stop;

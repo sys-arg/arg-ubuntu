@@ -48,6 +48,8 @@ TUI의 `submit()`·`pump()`에서 동기 D-Bus 호출이나 프로필 정리를 
 - `ArgLifecycleInfo.stop`은 최신 비중복 Stop 시도의 결과다. `requested`로 시도 유무, `result=ARG_BUSY`로 진행, `ARG_OK`로 종료·정리 완료, 그 밖의 결과로 실패를 구분한다. 최종 `stage/system_errno/error`는 후속 관측 오류나 뒤늦은 자연 종료로 지워지지 않으며 해당 대상의 새 Stop 시도에서 초기화한다. 현재 상태 진단인 `info.stage/system_errno/error`와 구분해 읽는다.
 - 요청 기한과 실패 이력은 현재 상태를 덮지 않는다. 관측 오류가 회복돼 tracker·메인·cgroup이 다시 정상으로 확인되면 `get/find`와 Monitor 입력은 Running·현재 관측 진단을 게시하고 이전 요청의 실패만 `info.stop`에 유지한다. 실제 현재 조회 실패·정리 실패는 계속 Unknown·Cleanup Failed로 표시한다.
 - Stop All은 현재 레코드에서 종료와 정리가 확인된 항목만 제외하고 대상을 다시 구성한다. 안전한 대상부터 처리하며 미확인·실패 대상이 하나라도 남으면 전체 성공을 게시하지 않는다.
+- 원래 Unit이 inactive 또는 MISSING이고 메인이 아직 살아 있으면, Stop 기한 만료 이후 현재 상태는 `Unknown`으로 게시한다. `Stopping`은 진행 중 요청이 있을 때만 유지하며, 이전 `info.stop`의 `STOP/ETIMEDOUT`과 종료 미확정·프로필 보존은 유지한다. Unit 조회 도중 기한이 지나도 같은 poll에서 갱신한다.
+- 새 Stop All에 이미 종료됐지만 정리가 남은 대상이 들어오면, 그 배치의 정리 결과와 10초 관찰 기한을 별도로 관리한다. 이전 선택 Stop의 실패는 `info.stop`에 보존하고 새 배치에 귀속시키지 않는다. 진행 중 선택 Stop을 포함하면 기존 요청 기한을 연장하거나 Stop을 중복 전송하지 않는다. 정리만 남은 대상도 기한 후에는 배치 실패를 확정하며 늦은 정리 성공으로 그 결과를 바꾸지 않는다.
 - Stop All 결과는 해당 요청의 결과다. Controller가 요청 ID와 연결하고, 이후 새 실행이 있었다면 다음 Exit에서 새 Stop All을 요청해야 한다. 진행 중에는 새 Run을 수락하지 않는다.
 - Stop All의 `completed`는 그 요청에서 종료·정리를 기한 내 확인한 성공 대상 수다. `failed`에는 기한을 넘겨 실제 종료된 대상도 포함한다. 따라서 모든 대상의 현재 `cleanup_complete=true`여도 기존 요청의 `result=ARG_FAILED`·`all_programs_stopped=false`는 유지될 수 있다. 명시적인 새 Stop All은 이미 종료·정리된 대상을 제외하며, 남은 대상이 없으면 0개 대상으로 성공한다. 이전 개별 Stop의 실패 이력은 그대로 남는다.
 - Unit 교체·scope 샘플 오류 등으로 관찰이 중단돼도 10초 기한을 적용한다. 만료 시 pending을 해제하고 `info.stop`에 Stop/`ETIMEDOUT`과 마지막 백엔드 원인 오류를 보존한다. 이후 poll의 현재 관측 진단은 변할 수 있지만 요청의 최종 결과는 유지한다.
