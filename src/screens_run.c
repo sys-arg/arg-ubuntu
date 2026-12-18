@@ -23,15 +23,21 @@ static bool ready(const ArgProgramView *program)
            program->executable == ARG_CHECK_PASSED && program->runtime == ARG_CHECK_PASSED;
 }
 
+static bool run_supported(const ArgProgramView *program)
+{
+    return !strcmp(program->id, "codex") || !strcmp(program->id, "chrome");
+}
+
 static const char *program_status(const ArgProgramView *program)
 {
+    bool supported = run_supported(program);
     if (ready(program))
-        return "Installed / Ready";
+        return supported ? "Installed / Ready" : "Installed / Ready (Run unsupported)";
     if (program->presence == ARG_PROGRAM_ABSENT)
-        return "Not installed";
+        return supported ? "Not installed" : "Not installed (Run unsupported)";
     if (program->presence == ARG_PROGRAM_PRESENT)
-        return "Installed / Not ready";
-    return "Installation unknown / Not ready";
+        return supported ? "Installed / Not ready" : "Installed / Not ready (Run unsupported)";
+    return supported ? "Installation unknown / Not ready" : "Installation unknown (Run unsupported)";
 }
 
 static const char *program_issue(ArgProgramIssue issue)
@@ -118,6 +124,9 @@ void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenV
         screen_text(view, "Run resumes after the Controller verifies the program is Ready.");
     } else {
         ArgGroupId group = run_group(ui);
+        screen_text(view, "MVP Run supports Codex CLI and Chrome. Other programs are discovery only.");
+        if (group == ARG_GROUP_AGENT)
+            screen_text(view, "ARG opens Agents in xterm and needs X11. Codex CLI itself also works in a plain terminal.");
         for (size_t i = 0; i < snapshot->program_count; ++i) {
             const ArgProgramView *program = &snapshot->programs[i];
             if (program->group == group)

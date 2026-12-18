@@ -76,6 +76,7 @@ static const char *const environment_names[] = {
 typedef struct {
     ArgRegistryProgram programs[PROGRAM_COUNT];
     ArgRegistryDependency dependencies[PROGRAM_COUNT][MAX_DEPS];
+    char details[PROGRAM_COUNT][PATH_MAX + 1024];
 } RegistryData;
 
 struct ArgRegistry {
@@ -2143,7 +2144,13 @@ close_fds:
     return result;
 }
 
-static ArgCheckState gui_state(Discovery *discovery, bool wayland)
+typedef struct {
+    ArgCheckState state;
+    const char *detail;
+    bool configured;
+} GuiCheck;
+
+static GuiCheck gui_state(Discovery *discovery, bool wayland)
 {
     char **saved = discovery->scan->environment;
     const char *display = saved[wayland ? ENV_WAYLAND : ENV_DISPLAY];
@@ -2158,15 +2165,19 @@ static ArgCheckState gui_state(Discovery *discovery, bool wayland)
             else if (result < 0 && errno != ENOENT && errno != ENOTDIR) {
                 note_resource(discovery, errno);
                 free(socket);
-                return ARG_CHECK_UNKNOWN;
+                return (GuiCheck){ARG_CHECK_UNKNOWN,
+                    "Wayland socket could not be checked. Verify the GUI session and retry.", true};
             }
         }
         free(socket);
     }
     if (!display || !*display)
-        return ARG_CHECK_FAILED;
+        return (GuiCheck){ARG_CHECK_FAILED, wayland ?
+            "No Wayland display or socket. Open ARG from a GUI terminal." :
+            "No X11 display (DISPLAY is unset). Open ARG from a GUI terminal.", false};
     if (wayland && display[0] != '/' && (!saved[ENV_RUNTIME] || saved[ENV_RUNTIME][0] != '/'))
-        return ARG_CHECK_UNKNOWN;
+        return (GuiCheck){ARG_CHECK_UNKNOWN,
+            "Wayland runtime directory is unavailable. Use the logged-in GUI session.", true};
 
     const char *path = wayland ? "/usr/bin/wayland-info" : "/usr/bin/xdpyinfo";
     File helper = {.fd = -1};
@@ -2176,7 +2187,12 @@ static ArgCheckState gui_state(Discovery *discovery, bool wayland)
         inspect_elf(discovery, &helper, &elf) || executable_access(discovery, &helper) ||
         interpreter_state(discovery, &elf) != ARG_CHECK_PASSED) {
         close_file(&helper);
-        return ARG_CHECK_UNKNOWN;
+        return (GuiCheck){ARG_CHECK_UNKNOWN,
+            reason == ARG_REGISTRY_NOT_FOUND ?
+                (wayland ? "Wayland check tool /usr/bin/wayland-info is missing. Install it and retry." :
+                           "X11 check tool /usr/bin/xdpyinfo is missing. Install it and retry.") :
+                (wayland ? "Wayland check tool could not be verified. Check /usr/bin/wayland-info." :
+                           "X11 check tool could not be verified. Check /usr/bin/xdpyinfo."), true};
     }
 
     char *environment[5] = {NULL};
@@ -2201,8 +2217,14 @@ static ArgCheckState gui_state(Discovery *discovery, bool wayland)
     for (size_t i = 1; i < count; ++i)
         free(environment[i]);
     close_file(&helper);
-    return result == PROBE_SUCCESS ? ARG_CHECK_PASSED :
-           result == PROBE_REJECTED ? ARG_CHECK_FAILED : ARG_CHECK_UNKNOWN;
+    if (result == PROBE_SUCCESS)
+        return (GuiCheck){.state = ARG_CHECK_PASSED, .configured = true};
+    return (GuiCheck){result == PROBE_REJECTED ? ARG_CHECK_FAILED : ARG_CHECK_UNKNOWN,
+        result == PROBE_REJECTED ?
+            (wayland ? "Wayland connection failed. Reopen ARG in the active GUI session." :
+                       "X11 connection failed. Reopen ARG in the active GUI session.") :
+            (wayland ? "Wayland connection could not be confirmed. Check the GUI session and retry." :
+                       "X11 connection could not be confirmed. Check the GUI session and retry."), true};
 }
 
 typedef struct {
@@ -2210,8 +2232,8 @@ typedef struct {
     ArgProgramPresence xterm_presence;
     ArgCheckState systemd_run;
     ArgCheckState manager;
-    ArgCheckState x11;
-    ArgCheckState wayland;
+    GuiCheck x11;
+    GuiCheck wayland;
     ArgCheckState node;
     ArgCheckState chrome_tools;
 } Runtime;
@@ -2263,6 +2285,40 @@ static ArgProgramIssue public_issue(ArgRegistryReason reason)
     }
 }
 
+/* Explain only facts already collected by this scan; never probe from UI. */
+static const char *runtime_detail(int index, const Selection *selection,
+                                  const Runtime *runtime, ArgRegistryReason reason)
+{
+    bool agent = catalog[index].group == ARG_GROUP_AGENT;
+    if (reason == ARG_REGISTRY_DEPENDENCY_MISSING) {
+        if (runtime->systemd_run == ARG_CHECK_FAILED)
+            return "systemd-run is unavailable on PATH. Check the systemd installation.";
+        if (runtime->manager == ARG_CHECK_FAILED)
+            return "systemd User Manager is unavailable. Use a normal user login session.";
+        if (selection->interpreter == ARG_CHECK_FAILED)
+            return "Program loader or interpreter is unavailable. Check the Linux installation.";
+        if (selection->node && runtime->node == ARG_CHECK_FAILED)
+            return "Linux Node.js is unavailable. Check the Codex npm runtime.";
+        if (agent && runtime->xterm == ARG_CHECK_FAILED)
+            return runtime->xterm_presence == ARG_PROGRAM_ABSENT ?
+                "xterm is not installed. ARG opens Agents in an independent X11 terminal; install xterm." :
+                "xterm is installed but unusable. Check its executable and runtime requirements.";
+    }
+    if (reason == ARG_REGISTRY_GUI_UNAVAILABLE || reason == ARG_REGISTRY_UNCONFIRMED) {
+        if (agent && runtime->x11.state != ARG_CHECK_PASSED)
+            return runtime->x11.detail;
+        if (!agent && runtime->x11.state != ARG_CHECK_PASSED &&
+            runtime->wayland.state != ARG_CHECK_PASSED) {
+            if (runtime->x11.configured) return runtime->x11.detail;
+            if (runtime->wayland.configured) return runtime->wayland.detail;
+            return "No GUI display is configured. Open ARG from a desktop terminal with X11 or Wayland.";
+        }
+        if (agent && runtime->xterm == ARG_CHECK_UNKNOWN)
+            return "xterm could not be verified. Check its installation and PATH, then retry.";
+    }
+    return arg_registry_reason_text(reason);
+}
+
 static void finish_program(RegistryData *data, int index, Search *search,
                            const Runtime *runtime)
 {
@@ -2271,7 +2327,7 @@ static void finish_program(RegistryData *data, int index, Search *search,
     bool agent = catalog[index].group == ARG_GROUP_AGENT;
     add_dependency(data, index, ARG_REGISTRY_SYSTEMD_RUN, runtime->systemd_run, false);
     add_dependency(data, index, ARG_REGISTRY_USER_MANAGER, runtime->manager, false);
-    add_dependency(data, index, ARG_REGISTRY_X11, runtime->x11, true);
+    add_dependency(data, index, ARG_REGISTRY_X11, runtime->x11.state, true);
     if (agent) {
         add_dependency(data, index, ARG_REGISTRY_XTERM, runtime->xterm, false);
         ArgRegistryDependency *xterm =
@@ -2280,7 +2336,7 @@ static void finish_program(RegistryData *data, int index, Search *search,
         if (xterm->presence == ARG_PROGRAM_ABSENT)
             xterm->reason = ARG_REGISTRY_NOT_FOUND;
     } else {
-        add_dependency(data, index, ARG_REGISTRY_WAYLAND, runtime->wayland, true);
+        add_dependency(data, index, ARG_REGISTRY_WAYLAND, runtime->wayland.state, true);
     }
 
     if (selection->path) {
@@ -2305,12 +2361,12 @@ static void finish_program(RegistryData *data, int index, Search *search,
         if (selection->chrome_wrapper)
             requirements = require_both(requirements, runtime->chrome_tools);
 
-        ArgCheckState gui = runtime->x11;
+        ArgCheckState gui = runtime->x11.state;
         if (!agent) {
-            if (gui == ARG_CHECK_PASSED || runtime->wayland == ARG_CHECK_PASSED)
+            if (gui == ARG_CHECK_PASSED || runtime->wayland.state == ARG_CHECK_PASSED)
                 gui = ARG_CHECK_PASSED;
             else
-                gui = gui == ARG_CHECK_FAILED && runtime->wayland == ARG_CHECK_FAILED ?
+                gui = gui == ARG_CHECK_FAILED && runtime->wayland.state == ARG_CHECK_FAILED ?
                       ARG_CHECK_FAILED : ARG_CHECK_UNKNOWN;
         }
         program->view.runtime = require_both(requirements, gui);
@@ -2330,7 +2386,9 @@ static void finish_program(RegistryData *data, int index, Search *search,
         }
     }
     program->view.issue = public_issue(program->reason);
-    program->view.detail = arg_registry_reason_text(program->reason);
+    program->view.detail = program->path ?
+        runtime_detail(index, selection, runtime, program->reason) :
+        arg_registry_reason_text(program->reason);
     if (selection->chrome_wrapper && runtime->chrome_tools == ARG_CHECK_FAILED)
         program->view.detail = "Chrome wrapper tool unavailable on PATH";
     else if (selection->chrome_wrapper && program->reason == ARG_REGISTRY_UNCONFIRMED &&
@@ -2338,6 +2396,12 @@ static void finish_program(RegistryData *data, int index, Search *search,
         program->view.detail = "Chrome wrapper tools could not be verified in the launch environment";
     else if (search->blocked_relative && program->reason == ARG_REGISTRY_INSPECTION_FAILED)
         program->view.detail = "Earlier relative PATH candidate could not be verified by absolute path";
+    if (program->path) {
+        const char *detail = program->view.detail ? program->view.detail : "";
+        snprintf(data->details[index], sizeof data->details[index],
+                 "%s%sDetected executable: %s", detail, *detail ? "\n" : "", program->path);
+        program->view.detail = data->details[index];
+    }
 }
 
 static void initialize_data(RegistryData *data, bool initial)

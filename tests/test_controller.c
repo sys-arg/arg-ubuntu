@@ -232,7 +232,7 @@ ArgResult __wrap_arg_registry_publish(ArgRegistry *registry, ArgRegistryScan **s
             registry->status.generation = registry->status.attempt;
         registry->status.result = result = ARG_OK;
         free(registry->detail);
-        registry->detail = strdup("fixture GUI unavailable");
+        registry->detail = strdup("fixture GUI unavailable\nDetected executable: /fixture/chrome");
         assert(registry->detail);
         bool xterm_unusable = current_view_fails || ready_path_fails;
         registry->xterm = (ArgRegistryDependency){
@@ -2221,7 +2221,8 @@ int main(int argc, char **argv)
     assert(programs[1].presence == ARG_PROGRAM_ABSENT && programs[1].issue == ARG_PROGRAM_ISSUE_NOT_FOUND);
     assert(programs[2].presence == ARG_PROGRAM_PRESENT && programs[2].runtime == ARG_CHECK_FAILED);
     assert(programs[2].detail != live_registry->detail &&
-           !strcmp(programs[2].detail, "fixture GUI unavailable"));
+           !strcmp(programs[2].detail, live_registry->detail));
+    assert(strstr(programs[2].detail, "Detected executable: /fixture/chrome"));
     assert(xterm->presence == ARG_PROGRAM_PRESENT && !xterm->selectable);
     assert(!xterm->detail);
     assert(programs[3].presence == ARG_PROGRAM_PRESENCE_UNKNOWN);

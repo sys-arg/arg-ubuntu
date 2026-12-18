@@ -7,7 +7,10 @@ static const struct {
 } topics[] = {
     {"Run", "How to launch managed programs", {
         "Choose Agent or App, then choose a program. The Registry shows whether it is installed and Ready.",
-        "Run is available for Codex CLI and Google Chrome in the MVP. Automatic installation requires backend support.",
+        "MVP Run supports Codex CLI and Google Chrome. Claude and VS Code are discovery only.",
+        "Detected executable shows the Linux path found by Registry, including installations outside PATH.",
+        "ARG opens Agents in xterm and needs X11. Codex CLI itself can run in a plain terminal.",
+        "If GUI checks fail, reopen ARG from a terminal in the active desktop session. Check xterm and the reported probe tool.",
     }},
     {"Weight", "Understand CPU allocation policies", {
         "Choose a preset or edit the Agent percentage in Custom. The App percentage is the remainder.",

@@ -579,6 +579,17 @@ int main(int argc, char *argv[])
                         .cpu_share.state = ARG_METRIC_IDLE, .memory_mib.state = ARG_METRIC_UNAVAILABLE},
     };
     init_install_views(&fixture);
+    if (!strcmp(argv[2], "run-diagnostics")) {
+        fixture.programs[0] = (ArgProgramView){.id = "codex", .label = "Codex CLI",
+            .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_PRESENT,
+            .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_FAILED,
+            .issue = ARG_PROGRAM_ISSUE_GUI_UNAVAILABLE,
+            .detail = "No X11 display (DISPLAY is unset). Open ARG from a GUI terminal.\n"
+                      "Detected executable: /fixture/codex"};
+        fixture.programs[1].presence = ARG_PROGRAM_PRESENCE_UNKNOWN;
+        fixture.programs[1].executable = fixture.programs[1].runtime = ARG_CHECK_UNKNOWN;
+        fixture.programs[1].detail = "Installation could not be confirmed";
+    }
     ArgActivityLog *log = arg_log_create();
     ArgLogEntry entry = {.level = ARG_LOG_INFO, .message = "Screen fixture started"};
     assert(log && arg_log_append(log, &entry) == ARG_OK);

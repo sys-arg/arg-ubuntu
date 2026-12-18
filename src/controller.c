@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ typedef struct {
     ArgCheckState executable;
     ArgCheckState runtime;
     ArgProgramIssue issue;
-    char detail[384];
+    char detail[PATH_MAX + 1024];
 } RegistryProgram;
 
 /* Value-only data. The worker owns the Registry and everything it lends. */
@@ -680,7 +681,7 @@ static void run_program(Programs *programs, ArgResourceController *resource,
     const RegistryProgram *entry = &done->registry.programs[work.program];
     if (!ready_program(entry)) {
         done->run_status = ARG_UNAVAILABLE;
-        snprintf(done->detail, sizeof done->detail, "%s",
+        snprintf(done->detail, sizeof done->detail, "%.*s", (int)sizeof done->detail - 1,
                  entry->detail[0] ? entry->detail : "Program is no longer Ready");
         return;
     }
