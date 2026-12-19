@@ -6,12 +6,12 @@
 
 | 항목 | 이번 기록 |
 | --- | --- |
-| 검증일 | 2026-12-18 |
-| 검증한 dev 커밋 | `2df68171099228eb2ab78b1e62f439ce02978380` |
+| 검증일 | 2026-12-19 |
+| 검증한 dev 커밋 | `cb4d3b5cac1edb976bb855b390bd2ee177af6de4` |
 | 소스 준비 | 위 커밋의 `git archive`를 빈 디렉터리에 해제 |
-| 포함한 변경 | Run 진단 안내 PR #65까지 병합된 dev |
-| 미포함 변경 | 종료 처리 수정 [PR #58](https://github.com/sys-arg/arg-ubuntu/pull/58), 성능 측정 [PR #56](https://github.com/sys-arg/arg-ubuntu/pull/56) |
-| 최종 제출 후보 | 아직 확정하지 않음. 채택할 수정 병합 후 아래 절차를 재실행하고 SHA·결과를 갱신해야 함 |
+| 포함한 변경 | 종료 처리 수정 PR #58과 Run 진단 안내 PR #65가 병합된 dev |
+| 미포함 변경 | 성능 측정 [PR #56](https://github.com/sys-arg/arg-ubuntu/pull/56): #24의 별도 작업 |
+| 빌드 검수 후보 | 위 dev의 기본 빌드·전체 회귀·엄격 빌드·Help 재검수 완료. 실제 GUI 인수·README·main 릴리즈는 별도 작업 |
 
 이번 검수에서는 루트 [Makefile](../Makefile)과 [tests/Makefile](../tests/Makefile)의 결함을 발견하지 않아 수정하지 않았다. 문서의 SHA는 실제 검증한 소스 기준이며, 이 기록을 추가한 문서 커밋의 SHA와 구분한다.
 
@@ -53,7 +53,7 @@ pkg-config --modversion libsystemd ncursesw libarchive libcurl openssl json-c
 
 ```bash
 set -euo pipefail
-verified_commit=2df68171099228eb2ab78b1e62f439ce02978380
+verified_commit=cb4d3b5cac1edb976bb855b390bd2ee177af6de4
 build_dir=$(mktemp -d /tmp/arg-build-check.XXXXXXXX)
 git archive --format=tar "$verified_commit" | tar -xf - -C "$build_dir"
 cd "$build_dir"
@@ -98,7 +98,7 @@ gcc -dumpmachine
 
 모두 반환값 `0`이었다. 엄격 빌드는 경고 없이 통과했고 Help 출력은 동일했다. 바이너리는 `ELF64`, `AArch64`로 확인했다. `CFLAGS` 변경을 검증할 때에는 이전 오브젝트가 재사용되지 않도록 `make clean`을 먼저 실행한다.
 
-의존성 부재는 제품 작업 디렉터리가 아닌, Makefile만 복사한 별도 빈 디렉터리에서 `PKG_CONFIG=false`로 모의했다. 실제 패키지를 제거하지 않았다.
+의존성 부재 검증은 2026-12-18에 수행한 결과다. 12월 19일 재검수에서도 아래 Makefile 두 파일의 해시가 동일함을 확인해 유지했다. 제품 작업 디렉터리가 아닌, Makefile만 복사한 별도 빈 디렉터리에서 `PKG_CONFIG=false`로 모의했다. 실제 패키지를 제거하지 않았다.
 
 ```bash
 make PKG_CONFIG=false
@@ -118,11 +118,12 @@ Missing pkg-config dependencies. Required modules are libsystemd ncursesw libarc
 01eae91ae0ef828ffc37f0da6746a6412e3ee01f838dba2ac03b8904706300d1  tests/Makefile
 ```
 
-## 검증 경계와 최종 후보 재검수
+## 검증 경계와 후속 인수
 
 - C 테스트는 필요한 GUI 프로브·User Manager·cgroup 백엔드에 대체 구현을 사용하고, 일부 프로세스 검증에는 실제 fork/exec·procfs를 사용한다. PTY 성공은 화면·입력·Resize와 Controller 계약 검증이다.
 - 이 컨테이너에는 GUI 디스플레이와 사용자 D-Bus 소켓이 없다. 실제 Codex·Chrome GUI 창, User Manager, 실제 cgroup 소속·CPUWeight·Monitor·종료 인수는 실행하지 않았다. [Issue #62](https://github.com/sys-arg/arg-ubuntu/issues/62)에서 통합 후보로 확인한다.
 - x86_64와 UTM 내부의 빌드 결과는 이번 기록에 포함하지 않는다. 위 결과는 Ubuntu ARM64 컨테이너에서 확인한 결과다.
-- 검증한 dev에는 [Issue #57](https://github.com/sys-arg/arg-ubuntu/issues/57)의 종료 수정 PR #58이 아직 없다. 이 기록은 알려진 종료 결함의 해소나 최종 제출 준비 완료를 뜻하지 않는다. 채택할 수정 병합 후 깨끗한 dev 사본에서 기본 빌드·전체 회귀·엄격 빌드·Help를 다시 확인하고 이 기록을 갱신해야 한다. #61의 최종 후보 검수 완료는 그때 판단한다.
+- [Issue #57](https://github.com/sys-arg/arg-ubuntu/issues/57)의 두 Lifecycle 수정이 PR #58로 병합된 뒤, 위 dev SHA의 깨끗한 사본에서 빌드·전체 회귀·엄격 빌드·Help를 다시 확인했다. 현재 후보의 빌드 차단 결함은 발견하지 않았다. 다만 원본 UTM Registry 실패의 원인은 아직 미확정이며 #57·#62에서 추적한다. 컨테이너 회귀 통과만으로 UTM 원인 해소나 전체 제출 준비 완료를 선언하지 않는다.
+- 향후 제품 소스·Makefile·테스트가 바뀌면 그 변경이 통합된 후보 SHA에서 이 절차를 다시 수행해야 한다. 성능평가 자료·README·main Release 준비는 각각 #24·#63·#64에서 관리한다.
 - 현재 dev의 GitHub `Validate PR`은 Git 규약 검사다. `.github/workflows/dev-tests.yml`은 현재 커밋에 없으며, 이 문서의 C·PTY 결과는 수동 실행한 결과다. main 대상 `Validate submission`의 제품 빌드 검사와도 구분한다.
 - 이번 변경은 검증 문서만 추가하므로 별도 sanitizer·정적 분석을 반복하지 않았다. 제품 소스·Makefile·공개 API의 변경은 없다.
