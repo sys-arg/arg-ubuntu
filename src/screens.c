@@ -15,6 +15,7 @@
 static const char *const titles[SCREEN_COUNT] = {
     [SCREEN_MAIN] = "SELECT A FEATURE", [SCREEN_RUN] = "SELECT A GROUP",
     [SCREEN_AGENT] = "SELECT AN AGENT", [SCREEN_APP] = "SELECT AN APPLICATION",
+    [SCREEN_RUN_MANUAL] = "MANUAL SETUP REQUIRED",
     [SCREEN_RUN_INSTALL] = "INSTALL REQUIRED PROGRAMS", [SCREEN_SETUP] = "INITIAL SETUP",
     [SCREEN_SETUP_SELECT] = "CHOOSE PROGRAMS", [SCREEN_SETUP_PROGRESS] = "INSTALLATION",
     [SCREEN_APPROVAL] = "INSTALLATION APPROVAL",
@@ -268,7 +269,8 @@ void screens_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView 
     if (ui->input_result != ARG_OK)
         screen_line(view, "Request: %s", screen_result(ui->input_result));
     switch (ui->page) {
-    case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP: case SCREEN_RUN_INSTALL:
+    case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP:
+    case SCREEN_RUN_MANUAL: case SCREEN_RUN_INSTALL:
         screens_run_view(ui, snapshot, view);
         break;
     case SCREEN_SETUP: case SCREEN_SETUP_SELECT: case SCREEN_SETUP_PROGRESS: case SCREEN_APPROVAL:
@@ -401,7 +403,8 @@ void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
     }
     ui->input_result = ARG_OK;
     switch (ui->page) {
-    case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP: case SCREEN_RUN_INSTALL:
+    case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP:
+    case SCREEN_RUN_MANUAL: case SCREEN_RUN_INSTALL:
         screens_run_action(ui, snapshot, ctl, back);
         break;
     case SCREEN_SETUP: case SCREEN_SETUP_SELECT: case SCREEN_SETUP_PROGRESS: case SCREEN_APPROVAL:

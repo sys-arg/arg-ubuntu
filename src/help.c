@@ -34,9 +34,9 @@ static const struct {
         "Cancel returns to Main. A failed exit shows the reason and can be retried.",
     }},
     {"Installation and Setup", "Manage required applications", {
-        "Setup requires automatic installation support. Install programs separately for the MVP.",
-        "xterm is a separate dependency for Agents. License, system package and VS Code fallback approvals are separate.",
-        "The host terminal handles authentication. Retry starts a new installation request with fresh approvals.",
+        "Select a missing program in Run for its setup instructions.",
+        "Install Codex CLI and Chrome separately in Ubuntu. Codex also needs xterm and X11.",
+        "See README.md for dependencies and official installation links.",
     }},
     {"Keyboard and Display", "Navigation and responsive layout", {
         "Arrow keys move the selection. Enter opens or confirms it. Esc goes back.",
