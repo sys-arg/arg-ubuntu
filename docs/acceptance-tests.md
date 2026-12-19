@@ -303,6 +303,16 @@ Custom 65:35의 325/175는 최종 후보 종료 후 수집에서도 확인했다
 
 위 `FAIL`의 재현 위치는 PR #53 독립 회귀 또는 PR #54 작성자 자동 회귀다. 기본 제품 종료 경로는 실제 인수 표의 해당 행을 따른다. [PR #53 독립 재리뷰](https://github.com/sys-arg/arg-ubuntu/pull/53#pullrequestreview-6211337433) · [PR #54 잔여 문제](https://github.com/sys-arg/arg-ubuntu/pull/54)
 
+## 2026-12-18 종료 결함 후속 수정
+
+[Issue #57](https://github.com/sys-arg/arg-ubuntu/issues/57)에서 위 두 Lifecycle FAIL의 재현 사례를 보완했다. 이 절은 앞선 12월 7일 제품 인수의 판정과 관측 기록을 대체하지 않는다.
+
+- inactive/MISSING Unit에서 Stop 만료 후 Stopping이 남는 문제를 수정했다. 메인이 살아 있으면 Unknown, 종료·정리는 미확정으로 유지하며 과거 STOP/ETIMEDOUT을 보존한다. Unit 조회 도중 기한이 지나는 경우도 회귀에 포함했다.
+- 이전 선택 Stop의 정리 실패가 새 Stop All에 혼입되는 문제를 수정했다. 새 배치의 정리 결과·기한을 분리하고, 기존 Stop 실패 이력과 진행 중 요청의 기한·중복 전송 방지를 유지한다.
+- Ubuntu 24.04.5 ARM64 컨테이너 일반 사용자에서 수정 전 두 재현 테스트의 실패와 수정 후 통과를 확인했다. Unit/cgroup과 일시적인 프로필 정리 EBUSY는 fixture이며 실제 fork·pidfd·지정 reaper를 사용한다. 새 수정본의 실제 GUI·systemd/cgroup 인수는 미실행이다.
+- PR #56에서 기록한 UTM ARM64 Registry 단언 실패는 같은 아키텍처의 컨테이너에서 재현되지 않았다. 기존 Registry 회귀는 통과했으며 제품 코드나 Ready 조건을 변경하지 않았다. UTM 원본 로그 조회는 게스트 에이전트 부재·SSH 인증 제한 및 화면 도구 오류로 수행하지 못했다. 원인은 미확정이다.
+- 프로필 정리 회귀의 간헐적 타임아웃, 실제 인수의 NOT TESTED 항목과 최종 독립 리뷰는 계속 남는다. 이번 수정으로 전체 인수 완료를 선언하지 않는다.
+
 ## Issue #23 완료 조건과 #24 전달
 
 | #23 MVP 완료 조건 | 증거 범위 |
