@@ -78,7 +78,7 @@ App applied: 400
 
 | 표시 또는 증상 | 확인할 내용 |
 | --- | --- |
-| `Not installed` | Ubuntu 내부의 Linux 설치본과 PATH를 확인합니다. Run 상세의 `Detected executable`에는 탐색한 경로가 표시됩니다. |
+| `Not installed` | Codex CLI 또는 Google Chrome을 선택하면 `Manual Setup Required`에서 공식 설치 링크를 확인할 수 있습니다. 설치 후 Ubuntu 데스크톱의 터미널에서 ARG를 다시 실행합니다. |
 | `Installed / Not ready` 또는 `GUI unavailable` | 설치 파일은 발견됐습니다. tty나 GUI 연결 없는 SSH에서 실행했다면 Ubuntu 데스크톱의 터미널에서 다시 실행합니다. 상세 메시지에 따라 xterm, `xdpyinfo` 또는 `wayland-info`와 연결 상태를 확인합니다. |
 | `Installation unknown / Not ready` | 설치 여부를 확인할 수 없습니다. 상세 진단의 경로와 접근 권한을 확인한 뒤 다시 탐색합니다. Stop 화면의 `Unknown`은 관리 프로그램의 현재 상태를 확정할 수 없다는 뜻입니다. |
 | User Manager·D-Bus 초기화 실패 | 일반 사용자 로그인 세션에서 `systemctl --user show -p Version`으로 연결을 확인합니다. `stat -fc %T /sys/fs/cgroup`의 cgroup v2 출력은 `cgroup2fs`입니다. |
