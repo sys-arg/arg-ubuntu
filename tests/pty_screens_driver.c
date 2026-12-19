@@ -432,6 +432,10 @@ static ArgResult pump(void *context)
         fixture->delayed_install_id = 0;
         break;
     case 'v': publish_install_success(fixture); break;
+    case 'b':
+        verify_installed_target(fixture,
+            (ArgInstallTarget){.kind = ARG_INSTALL_TARGET_PROGRAM, .data.program = "chrome"});
+        break;
     case 'o': {
         ArgInstanceView temp = fixture->instances[0];
         fixture->instances[0] = fixture->instances[1];
@@ -579,7 +583,16 @@ int main(int argc, char *argv[])
                         .cpu_share.state = ARG_METRIC_IDLE, .memory_mib.state = ARG_METRIC_UNAVAILABLE},
     };
     init_install_views(&fixture);
-    if (!strcmp(argv[2], "run-diagnostics")) {
+    if (!strcmp(argv[2], "manual-setup")) {
+        fixture.view.setup.targets = NULL;
+        fixture.view.setup.target_count = 0;
+        for (size_t i = 0; i < COUNT(fixture.programs); ++i) {
+            fixture.programs[i].presence = ARG_PROGRAM_ABSENT;
+            fixture.programs[i].executable = fixture.programs[i].runtime = ARG_CHECK_UNKNOWN;
+            fixture.programs[i].issue = ARG_PROGRAM_ISSUE_NOT_FOUND;
+            fixture.programs[i].detail = NULL;
+        }
+    } else if (!strcmp(argv[2], "run-diagnostics")) {
         fixture.programs[0] = (ArgProgramView){.id = "codex", .label = "Codex CLI",
             .group = ARG_GROUP_AGENT, .presence = ARG_PROGRAM_PRESENT,
             .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_FAILED,
