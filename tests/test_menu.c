@@ -69,10 +69,16 @@ static const ArgProgramView run_programs[] = {
      .executable = ARG_CHECK_PASSED, .runtime = ARG_CHECK_PASSED},
 };
 
+static const ArgSetupTargetView install_targets[] = {
+    {.target = {.kind = ARG_INSTALL_TARGET_PROGRAM, .data.program = "codex"},
+     .presence = ARG_PROGRAM_ABSENT, .selectable = true},
+};
+
 static ArgTuiSnapshot run_snapshot(void)
 {
     return (ArgTuiSnapshot){.programs = run_programs,
-                            .program_count = sizeof(run_programs) / sizeof(*run_programs)};
+                            .program_count = sizeof(run_programs) / sizeof(*run_programs),
+                            .setup = {.targets = install_targets, .target_count = 1}};
 }
 
 static void publish_ready_program(ArgTuiSnapshot *snapshot, ArgProgramView *programs,
@@ -168,6 +174,23 @@ static void choose_codex_install(Screens *ui, const ArgTuiSnapshot *snapshot, Re
     press(ui, snapshot, recorder, KEY_DOWN);
 }
 
+static void test_installer_removed_before_confirmation(void)
+{
+    ArgTuiSnapshot snapshot = run_snapshot();
+    Screens ui = {0};
+    Recorder recorder = {0};
+    choose_codex_install(&ui, &snapshot, &recorder);
+    snapshot.setup.target_count = 0;
+
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.input_result == ARG_UNAVAILABLE && !recorder.attempts);
+    assert(screens_sync(&ui, &snapshot));
+    assert(ui.page == SCREEN_RUN_MANUAL && ui.discard_input);
+
+    press(&ui, &snapshot, &recorder, '\n');
+    assert(ui.page == SCREEN_AGENT && !recorder.attempts);
+}
+
 static void test_install_and_run_reserves_both_request_ids(void)
 {
     ArgTuiSnapshot snapshot = run_snapshot();
@@ -212,8 +235,8 @@ static void test_install_and_run_reserves_both_request_ids(void)
 static void test_install_and_run_rejection_preserves_request_ids(void)
 {
     ArgTuiSnapshot snapshot = run_snapshot();
-    snapshot.setup = (ArgSetupView){.phase = ARG_SETUP_CONTINUED,
-                                   .request = {.id = 1, .state = ARG_REQUEST_SUCCEEDED}};
+    snapshot.setup.phase = ARG_SETUP_CONTINUED;
+    snapshot.setup.request = (ArgRequestStatus){.id = 1, .state = ARG_REQUEST_SUCCEEDED};
     snapshot.run_request = (ArgRequestStatus){.id = 2, .state = ARG_REQUEST_SUCCEEDED};
     Screens ui = {.setup_id = 1, .run_id = 2};
     Recorder recorder = {.submitted = 2, .attempts = 2, .submit_result = ARG_UNAVAILABLE};
@@ -507,6 +530,7 @@ int main(void)
     assert(MENU_COUNT == sizeof(names) / sizeof(*names));
     for (size_t i = 0; i < MENU_COUNT; ++i)
         assert(strcmp(arg_menu[i].name, names[i]) == 0);
+    test_installer_removed_before_confirmation();
     test_install_and_run_reserves_both_request_ids();
     test_run();
     test_install_and_run_rejection_preserves_request_ids();

@@ -184,6 +184,33 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(self.requests, ["one codex resume=1", "run chrome"])
         self.expect_exit()
 
+    def test_missing_programs_offer_manual_setup_without_sending_install_requests(self):
+        self.start("manual-setup")
+        self.press(ENTER + ENTER, "SELECT AN AGENT", "Codex CLI: Not installed")
+        codex = self.press(ENTER, "MANUAL SETUP REQUIRED", "Codex CLI is not installed.",
+                           "https://learn.chatgpt.com/docs/codex/cli",
+                           "https://github.com/sys-arg/arg-ubuntu#readme", "> Back")
+        self.assertNotIn("Install and Run", codex)
+        self.resize(48, 20, "MANUAL SETUP REQUIRED", "> Back")
+        self.resize(80, 30, "MANUAL SETUP REQUIRED", "> Back")
+        self.press(DOWN + ENTER, "SELECT AN AGENT", "> Codex CLI")
+        self.press(DOWN + ENTER, "MANUAL SETUP REQUIRED", "Claude Code is not installed.",
+                   "Run is unsupported", "> Back")
+        self.press(ESC, "SELECT AN AGENT", "> Claude Code")
+        self.press(ESC + DOWN + ENTER, "SELECT AN APPLICATION", "> Google Chrome")
+        chrome = self.press(ENTER, "MANUAL SETUP REQUIRED", "Google Chrome is not installed.",
+                            "https://www.google.com/chrome/", "README.md")
+        self.assertNotIn("Install and Run", chrome)
+        self.press(ESC, "SELECT AN APPLICATION", "> Google Chrome")
+        self.press(DOWN + ENTER, "MANUAL SETUP REQUIRED", "Visual Studio Code is not installed.",
+                   "Run is unsupported", "> Back")
+        self.press(ENTER, "SELECT AN APPLICATION", "> Visual Studio Code")
+        self.assertEqual(self.requests, [])
+        self.publish(b"b", "Google Chrome: Installed / Ready")
+        self.press(UP + ENTER, "Run request: Succeeded")
+        self.assertEqual(self.requests, ["run chrome"])
+        self.expect_exit()
+
     def test_run_diagnostics_preserve_presence_and_explain_gui(self):
         self.start("run-diagnostics")
         self.press(ENTER + ENTER, "SELECT AN AGENT", "Codex CLI: Installed / Not ready",
@@ -455,12 +482,12 @@ class ScreensPtyTest(unittest.TestCase):
     def test_help_scroll_exit_cancel_and_partial_retry(self):
         self.start()
         self.press(END + UP + ENTER, "HELP", "Keyboard and Display")
-        self.press(DOWN * 5 + ENTER, "Installation and Setup", "host terminal handles authentication")
+        self.press(DOWN * 5 + ENTER, "Installation and Setup", "official installation links")
         self.resize(20, 6, "ARG / HELP")
-        scrolled = self.press(PAGE_DOWN, "programs")
+        scrolled = self.press(PAGE_DOWN, "Install Codex CLI")
         self.resize(10, 3, "ARG / HELP")
-        self.assertEqual(self.resize(20, 6, "programs"), scrolled)
-        self.resize(80, 24, "Return to help topics", "Setup requires automatic installation support")
+        self.assertEqual(self.resize(20, 6, "Install Codex CLI"), scrolled)
+        self.resize(80, 24, "Return to help topics", "xterm", "and X11.")
         self.press(ESC, "> Installation", "Keyboard and Display")
         self.press(ESC + END + ENTER, "EXIT ARG", "Keep Programs", "Stop All and Exit", "Cancel")
         self.press(END + ENTER, "SELECT A FEATURE")
