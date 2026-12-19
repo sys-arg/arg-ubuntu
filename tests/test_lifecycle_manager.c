@@ -3,17 +3,30 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/wait.h>
+#include "state_manager.h"
+
+static ArgResult fixture_profile_cleanup(ArgStateProfile *profile);
+#define arg_state_profile_cleanup fixture_profile_cleanup
 #include "../src/lifecycle_manager.c"
+#undef arg_state_profile_cleanup
 
 static struct {
     ArgLifecycleObservation records[2];
     int gates[2];
-    bool inactive[2], empty[2], denied[2];
+    bool inactive[2], missing[2], empty[2], denied[2];
+    bool cleanup_busy;
     bool source_error, read_error, bus_error, replace, hold_reap, sample_error, fail_after_stop;
     unsigned stops[2], polls;
     int64_t now;
-    int64_t confirm_delay;
+    int64_t confirm_delay, cleanup_delay, observe_delay;
 } fixture;
+static ArgResult fixture_profile_cleanup(ArgStateProfile *profile)
+{
+    if (fixture.cleanup_busy) { errno = EBUSY; return ARG_BUSY; }
+    fixture.now += fixture.cleanup_delay;
+    return arg_state_profile_cleanup(profile);
+}
+
 static bool fail_allocation;
 static bool deny_pidfd;
 long __real_syscall(long, ...);
@@ -60,7 +73,12 @@ ArgCgroupResult arg_cgroup_observe(ArgCgroupManager *m, const char *name,
 {
     assert(m); *error = (ArgCgroupError){0};
     if (fixture.bus_error) { error->result = ARG_CGROUP_RETRY; error->system_errno = ETIMEDOUT; return ARG_CGROUP_RETRY; }
-    size_t i = index_for(name); *out = fixture.records[i].scope;
+    size_t i = index_for(name); fixture.now += fixture.observe_delay;
+    if (fixture.missing[i]) {
+        *error = (ArgCgroupError){.result = ARG_CGROUP_MISSING, .system_errno = ENOENT};
+        return ARG_CGROUP_MISSING;
+    }
+    *out = fixture.records[i].scope;
     if (fixture.inactive[i]) { strcpy(out->active_state, "inactive"); out->owned = false; }
     if (fixture.replace) ++out->invocation_id[0];
     return ARG_CGROUP_OK;
@@ -88,7 +106,8 @@ ArgCgroupResult arg_cgroup_confirm_scope_end(ArgCgroupManager *m,
 {
     assert(m); *error = (ArgCgroupError){0};
     size_t i = index_for(expected->name);
-    bool ended = !fixture.bus_error && !fixture.replace && fixture.inactive[i] && fixture.empty[i];
+    bool ended = !fixture.bus_error && !fixture.replace &&
+        (fixture.inactive[i] || fixture.missing[i]) && fixture.empty[i];
     if (ended) fixture.now += fixture.confirm_delay;
     return ended ? ARG_CGROUP_OK : ARG_CGROUP_RETRY;
 }
@@ -305,6 +324,104 @@ static void test_pid_deadline_recovery(void)
     review_finish(m);
 }
 
+static void test_inactive_stop_deadline(bool missing, int64_t delay)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_stop(m, fixture.records[0].id) == ARG_OK);
+    fixture.records[0].scope_escaped = true;
+    fixture.records[0].main_pid_confirmed = false;
+    fixture.empty[0] = true;
+    fixture.missing[0] = missing; fixture.inactive[0] = !missing;
+    fixture.now += 9999; fixture.observe_delay = delay;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).stop_pending == !delay);
+    if (delay) assert(info(m, 0).state == ARG_INSTANCE_UNKNOWN);
+    for (unsigned elapsed = 0; elapsed <= 3; ++elapsed) {
+        fixture.now += elapsed ? 1000 : 1;
+        assert(arg_lifecycle_poll(m) == ARG_OK);
+        ArgLifecycleInfo v = info(m, 0), indexed;
+        assert(arg_lifecycle_get(m, 1, &indexed) == ARG_OK);
+        assert(!v.stop_pending && v.state == ARG_INSTANCE_UNKNOWN);
+        assert(indexed.state == ARG_INSTANCE_UNKNOWN && v.result == ARG_UNAVAILABLE);
+        assert(!v.termination_confirmed && !v.cleanup_complete && !v.stop_available);
+        assert(v.stop.result == ARG_FAILED && v.stop.stage == ARG_LIFECYCLE_STOP);
+        assert(v.stop.system_errno == ETIMEDOUT && fixture.stops[0] == 1);
+        ArgScopeSnapshot snapshot = scopes(m);
+        assert(snapshot.count == 2);
+        assert(snapshot.entries[1].state == ARG_INSTANCE_UNKNOWN);
+        assert(kill(fixture.records[0].main_pid, 0) == 0);
+    }
+    fixture.records[0].scope_escaped = false; fixture.records[0].main_pid_confirmed = true;
+    fixture.missing[0] = fixture.inactive[0] = fixture.empty[0] = false;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).state == ARG_INSTANCE_RUNNING);
+    assert(info(m, 0).stop.system_errno == ETIMEDOUT);
+    review_finish(m);
+}
+
+static void test_cleanup_batch_history(int64_t completion, int64_t delay)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_stop(m, fixture.records[0].id) == ARG_OK);
+    fixture.cleanup_busy = true;
+    finish_child(0); fixture.inactive[0] = fixture.empty[0] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    ArgLifecycleInfo prior = info(m, 0);
+    assert(prior.termination_confirmed && !prior.cleanup_complete);
+    assert(prior.stop.result == ARG_FAILED && prior.stop.system_errno == EBUSY);
+
+    assert(arg_lifecycle_stop_all(m) == ARG_OK);
+    assert(arg_lifecycle_stop_all_status(m).pending);
+    assert(fixture.stops[0] == 1 && fixture.stops[1] == 1);
+    finish_child(1); fixture.inactive[1] = fixture.empty[1] = true;
+    fixture.cleanup_busy = false; fixture.now += completion; fixture.cleanup_delay = delay;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    assert(info(m, 0).cleanup_complete && info(m, 1).cleanup_complete);
+    assert(info(m, 0).stop.result == prior.stop.result);
+    assert(info(m, 0).stop.stage == prior.stop.stage && info(m, 0).stop.system_errno == EBUSY);
+    ArgLifecycleStopAll result = arg_lifecycle_stop_all_status(m);
+    bool expired = completion + delay >= 10000;
+    assert(!result.pending && result.targets == 2);
+    assert(result.result == (expired ? ARG_FAILED : ARG_OK));
+    assert(result.completed == (expired ? 0U : 2U) && result.failed == (expired ? 2U : 0U));
+    assert(result.all_programs_stopped == !expired && scopes(m).count == 0);
+    bool cleaned; ArgLifecycleStopResult cause;
+    assert(arg_lifecycle_stop_all_target(m, fixture.records[0].id, &cleaned, &cause));
+    assert(cleaned == !expired && cause.result == (expired ? ARG_FAILED : ARG_OK));
+    assert(cause.system_errno == (expired ? ETIMEDOUT : 0));
+    assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_stop_all_status(m).result == result.result);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).targets == 0);
+    review_finish(m);
+}
+
+static void test_cleanup_only_batch_timeout(void)
+{
+    setup(); ArgLifecycleManager *m = review_manager();
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    finish_child(1); fixture.inactive[1] = fixture.empty[1] = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 1).cleanup_complete);
+    assert(arg_lifecycle_stop(m, fixture.records[0].id) == ARG_OK);
+    finish_child(0); fixture.inactive[0] = fixture.empty[0] = true;
+    fixture.cleanup_busy = true;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).termination_confirmed);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK);
+    assert(arg_lifecycle_stop_all_status(m).targets == 1);
+    fixture.now += 9999;
+    assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_stop_all_status(m).pending);
+    assert(info(m, 0).stop.system_errno == EBUSY && !info(m, 0).cleanup_complete);
+    ++fixture.now;
+    assert(arg_lifecycle_poll(m) == ARG_OK);
+    ArgLifecycleStopAll result = arg_lifecycle_stop_all_status(m);
+    assert(!result.pending && result.result == ARG_FAILED && result.failed == 1);
+    bool cleaned; ArgLifecycleStopResult cause;
+    assert(arg_lifecycle_stop_all_target(m, fixture.records[0].id, &cleaned, &cause));
+    assert(!cleaned && cause.system_errno == ETIMEDOUT && cause.error.system_errno == EBUSY);
+    fixture.cleanup_busy = false;
+    assert(arg_lifecycle_poll(m) == ARG_OK && info(m, 0).cleanup_complete);
+    assert(arg_lifecycle_stop_all_status(m).result == ARG_FAILED);
+    assert(info(m, 0).stop.system_errno == EBUSY && fixture.stops[0] == 1 && !fixture.stops[1]);
+    assert(arg_lifecycle_stop_all(m) == ARG_OK && arg_lifecycle_stop_all_status(m).all_programs_stopped);
+    review_finish(m);
+}
+
 static void test_completion_deadline(bool all, int64_t observed, int64_t delay)
 {
     setup(); ArgLifecycleManager *m = review_manager(); int64_t requested = fixture.now;
@@ -516,6 +633,11 @@ int main(void)
     assert(info(m, 0).termination_confirmed && !fixture.stops[0] && scopes(m).count == 1);
     finish_child(1); fixture.inactive[1] = fixture.empty[1] = true;
     assert(arg_lifecycle_poll(m) == ARG_OK && arg_lifecycle_destroy(m) == ARG_OK);
+    test_inactive_stop_deadline(false, 0); test_inactive_stop_deadline(true, 0);
+    test_inactive_stop_deadline(false, 2); test_inactive_stop_deadline(true, 2);
+    test_cleanup_batch_history(100, 0); test_cleanup_batch_history(9999, 0);
+    test_cleanup_batch_history(10000, 0); test_cleanup_batch_history(9999, 2);
+    test_cleanup_only_batch_timeout();
     test_terminal_evidence(); test_deadline_errors(false); test_deadline_errors(true);
     test_publication_after_stop(false); test_publication_after_stop(true);
     test_pid_deadline_recovery(); test_mixed_completion_deadline(); test_stop_diagnostic_provenance();
