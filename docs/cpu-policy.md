@@ -45,7 +45,7 @@ make -f tests/Makefile test CFLAGS="-std=c11 -Wall -Wextra -Werror"
 ```
 
 - 제품 빌드, C 테스트 8개와 Python PTY 테스트 6개가 통과했다.
-- [test_arg_policy.c](../tests/test_arg_policy.c)에서 Custom 전체 범위 저장·복원, 경계·잘못된 입력, 명시적 모드 보존, 재개방, 손상·과대·미지원 버전을 검증했다.
+- [test_arg_policy.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_arg_policy.c)에서 Custom 전체 범위 저장·복원, 경계·잘못된 입력, 명시적 모드 보존, 재개방, 손상·과대·미지원 버전을 검증했다.
 - 의존 모듈의 테스트 대역으로 양쪽 적용·재관찰, 부분 적용 롤백, 롤백 실패, ENOENT 복구 성공·실패, CPU 진단, 권한·숫자 오류, 생성·재생성, 타임아웃 이후 실제 적용 확인을 검증했다.
 - 실제 임시 상태 디렉터리의 쓰기 권한을 제거해 저장 실패와 커널 변경 요청 0회를 확인했다.
 - 실제 Activity Log에 Pending과 양쪽 오류가 기록되고, 미확인 상태의 과거 숫자가 표시되지 않는 것을 확인했다.

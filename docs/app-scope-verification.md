@@ -48,7 +48,7 @@ make -f tests/Makefile test CFLAGS='-std=c11 -Wall -Wextra -Werror'
 
 2026년 12월 5일 Ubuntu 24.04.4 ARM64, systemd 255, cgroup v2, 일반 사용자 세션에서 수행했다. 공식 Chrome `158.0.8127.107`과 인증된 Xvfb 가상 화면을 사용했다. 실제 모듈로 실행·이동·조회했으며 테스트 대체 구현은 사용하지 않았다.
 
-[verify_app_scope.c](../tests/verify_app_scope.c)는 #17 소스가 있는 별도 통합 디렉터리에서만 빌드하는 선택 실행 도구다. 기본 자동 테스트나 제품 실행에는 포함되지 않는다.
+[verify_app_scope.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/verify_app_scope.c)는 #17 소스가 있는 별도 통합 디렉터리에서만 빌드하는 선택 실행 도구다. 기본 자동 테스트나 제품 실행에는 포함되지 않는다.
 
 ```sh
 make -f tests/Makefile tests/.build/verify_app_scope
