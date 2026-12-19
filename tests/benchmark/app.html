@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ARG benchmark</title>
+<style>
+  body { font: 20px sans-serif; margin: 2rem; }
+  button { padding: 1rem 2rem; }
+  output { display: block; padding: 1rem; }
+</style>
+<button id="action">Update local view</button>
+<output id="view">Ready</output>
+<script>
+  const button = document.querySelector('#action');
+  const view = document.querySelector('#view');
+  let previousFrame;
+  let frameInterval;
+  window.response = null;
+  window.arm = id => {
+    window.response = {id};
+    const {left, top, width, height} = button.getBoundingClientRect();
+    return {x: left + width / 2, y: top + height / 2};
+  };
+  function frame(timestamp) {
+    frameInterval = previousFrame === undefined ? null : timestamp - previousFrame;
+    previousFrame = timestamp;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  button.addEventListener('click', event => {
+    if (!event.isTrusted || !window.response || 'event_ms' in window.response) return;
+    const response = window.response;
+    response.event_ms = event.timeStamp;
+    const delay = Number(new URLSearchParams(location.search).get('delay') || 0);
+    const until = performance.now() + delay;
+    while (performance.now() < until) { /* positive control */ }
+    view.textContent = `Local update ${response.id}`;
+    requestAnimationFrame(() => {
+      response.callback_ms = performance.now();
+      response.frame_interval_ms = frameInterval;
+    });
+  });
+</script>
