@@ -1229,6 +1229,12 @@ static void publish_policy(ArgController *controller, const Completion *done)
         .agent = slice_view(&policy->agent, policy->desired.agent, policy->verification),
         .app = slice_view(&policy->app, policy->desired.app, policy->verification),
     };
+    const ArgPolicyWeightView *weight = &controller->view.weight;
+    ArgWeights observed = {weight->agent.applied, weight->app.applied};
+    bool verified = weight->verification == ARG_WEIGHT_APPLIED &&
+                    weight->agent.applied_known && weight->app.applied_known;
+    arg_monitor_observe_weights(controller->monitor, verified ? &observed : NULL);
+    controller->view.comparison = arg_monitor_comparison(controller->monitor);
     arg_resource_log_result(policy, controller->log);
     controller->policy_pending = done->status == ARG_BUSY;
     controller->policy_blocks_exit = policy->mutation_pending;
@@ -1351,6 +1357,8 @@ static void clear_monitor_metrics(ArgController *controller)
 {
     controller->view.agent_metrics = unavailable_metrics();
     controller->view.app_metrics = unavailable_metrics();
+    arg_monitor_interrupt_comparison(controller->monitor, ARG_COMPARE_DATA_GAP);
+    controller->view.comparison = arg_monitor_comparison(controller->monitor);
 }
 
 static bool scope_active(const ArgScope *scope)
@@ -1389,6 +1397,10 @@ static void update_monitor_view(ArgController *controller, const ProcessSnapshot
             ++running[now->group];
         if (!same_scope_input(now, old))
             changed[now->group] = true;
+    }
+    if (changed[0] || changed[1]) {
+        arg_monitor_interrupt_comparison(controller->monitor, ARG_COMPARE_TARGET_CHANGED);
+        controller->view.comparison = arg_monitor_comparison(controller->monitor);
     }
     for (size_t i = 0; i < sizeof metrics / sizeof *metrics; ++i) {
         if (changed[i])
@@ -1579,6 +1591,7 @@ static void sample_monitor(ArgController *controller)
     if (result == ARG_OK) {
         arg_monitor_get(controller->monitor, ARG_GROUP_AGENT, &controller->view.agent_metrics);
         arg_monitor_get(controller->monitor, ARG_GROUP_APP, &controller->view.app_metrics);
+        controller->view.comparison = arg_monitor_comparison(controller->monitor);
         controller->monitor_failed = false;
         ++controller->view.revision;
         return;
@@ -1871,6 +1884,14 @@ static ArgResult submit(void *context, const ArgControllerRequest *request, ArgR
         log_message(controller, ARG_LOG_INFO, message);
     } else {
         controller->view.weight_request = accepted;
+        ArgWeights requested;
+        const ArgPolicyWeightView *weight = &controller->view.weight;
+        if (arg_policy_weights(work.selection, &requested) != ARG_OK ||
+            weight->verification != ARG_WEIGHT_APPLIED ||
+            requested.agent != weight->agent.applied || requested.app != weight->app.applied) {
+            arg_monitor_observe_weights(controller->monitor, NULL);
+            controller->view.comparison = arg_monitor_comparison(controller->monitor);
+        }
     }
     ++controller->view.revision;
     *out_id = accepted.id;

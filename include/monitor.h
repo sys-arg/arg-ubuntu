@@ -33,6 +33,32 @@ typedef struct {
 typedef struct ArgMonitor ArgMonitor;
 
 typedef enum {
+    ARG_COMPARE_POLICY_UNKNOWN, ARG_COMPARE_WARMUP, ARG_COMPARE_BASELINE_READY,
+    ARG_COMPARE_NEED_GROUPS, ARG_COMPARE_COLLECTING, ARG_COMPARE_READY,
+    ARG_COMPARE_SHORT_BEFORE, ARG_COMPARE_IDLE, ARG_COMPARE_TARGET_CHANGED,
+    ARG_COMPARE_DATA_GAP
+} ArgComparisonState;
+
+typedef struct {
+    double agent_share; /* App's share is the complement. */
+    double seconds;
+} ArgCpuWindow;
+
+typedef struct {
+    ArgComparisonState state;
+    ArgWeights previous, current;
+    ArgCpuWindow before, after;
+    bool baseline_ready; /* A fresh comparison can be started with another change. */
+} ArgWeightComparison;
+
+/* Pass NULL while a write or its verification is outstanding. Comparisons
+ * only use complete sampling intervals under an observed weight pair. */
+void arg_monitor_observe_weights(ArgMonitor *monitor, const ArgWeights *verified);
+ArgWeightComparison arg_monitor_comparison(const ArgMonitor *monitor);
+/* Invalidate a discontinuity observed between rate-limited Monitor samples. */
+void arg_monitor_interrupt_comparison(ArgMonitor *monitor, ArgComparisonState reason);
+
+typedef enum {
     ARG_METRIC_VALID,
     ARG_METRIC_SAMPLING,
     ARG_METRIC_UNAVAILABLE,

@@ -2,7 +2,7 @@
 
 **Ubuntu에서 AI 코딩 에이전트와 데스크톱 앱의 CPU 우선순위를 조절하는 터미널 프로그램**
 
-경북대학교 ELEC462 시스템 프로그래밍 · 15팀 · C11 · 제품 C 코드 11,681줄 · [제출 버전 v1.0.0](https://github.com/sys-arg/arg-ubuntu/releases/tag/v1.0.0)
+경북대학교 ELEC462 시스템 프로그래밍 · 15팀 · C11 · 제품 C 코드 11,869줄 · [최신 제출 소스](https://github.com/sys-arg/arg-ubuntu/tree/main)
 
 ## 프로젝트 개요
 
@@ -29,7 +29,7 @@ UTM의 Ubuntu에서 ARG로 Codex CLI와 Chrome을 실행한 뒤 **Monitor → Al
 | 1. 설치·실행 환경 진단 | Run → Agent 또는 App 목록 | 프로그램을 실행하기 전에 설치 경로와 준비 상태를 확인합니다. GUI 연결이 없으면 원인을 표시하고, 미설치 Codex·Chrome을 선택하면 공식 설치 방법을 안내합니다. [설치 탐색](src/application_registry.c) |
 | 2. 관리 프로그램 실행 | Run → Agent → Codex CLI 또는 App → Google Chrome | Codex는 독립 xterm, Chrome은 전용 프로필을 사용하는 창으로 열립니다. ARG는 실행한 프로그램을 해당 그룹의 systemd scope에서 추적합니다. |
 | 3. CPU 우선순위 설정 | Weight | Balanced, App 우선, Agent 우선 또는 Custom을 적용합니다. App 우선에서는 커널에 적용된 Agent/App 가중치 100/400을 확인할 수 있습니다. |
-| 4. 실시간 자원 모니터링 | Monitor → All Groups 또는 개별 그룹 | 실행 수와 측정 중인 scope 수, CPU 사용률, 메모리를 확인합니다. 두 프로그램을 실행하면 각 그룹에 `1 running / 1 monitored`가 표시됩니다. |
+| 4. 실시간 자원 모니터링 | Monitor → All Groups 또는 개별 그룹 | 실행 수, 측정 중인 scope 수, CPU 사용률과 메모리를 확인합니다. All Groups에서는 가중치 변경 전후 두 그룹이 사용한 CPU 시간의 비율도 비교할 수 있습니다. |
 | 5. 인스턴스 선택 종료 | Stop → 대상 선택 → Stop Instance | 선택한 실행 인스턴스만 종료합니다. Chrome을 선택하면 Chrome 창은 닫히고 Codex와 ARG는 계속 사용할 수 있습니다. |
 | 6. 세션 전체 정리 및 종료 | Exit → Stop All and Exit | 관리 중인 프로그램 전체의 종료와 정리를 확인한 뒤 ARG가 터미널을 복원하고 셸로 돌아갑니다. 정리가 일부만 끝나면 화면에 남은 상태를 표시해 재시도할 수 있습니다. [생명주기와 종료](docs/lifecycle-management.md) |
 
@@ -91,10 +91,10 @@ Codex CLI 자체는 일반 터미널에서도 사용할 수 있습니다. ARG에
 
 1. **Run → Agent → Codex CLI**를 선택합니다. 별도 `ARG Codex` 창이 열리고 방향키 입력이 해당 창에서 동작합니다.
 2. **Run → App → Google Chrome**을 선택합니다. Chrome 창이 열리면 ARG의 `Active Programs`가 2가 됩니다.
-3. **Weight → Weight to App**을 선택합니다. Agent 20% / App 80%와 적용값 100/400을 확인합니다. Custom에서는 좌·우로 비율을 바꾸고 **Apply**를 선택합니다.
-4. **Monitor → All Groups**에서 각 그룹이 `1 running / 1 monitored`로 집계되는지 확인합니다.
+3. **Monitor → All Groups**를 엽니다. 각 그룹에 `1 running / 1 monitored`가 표시되면 같은 두 프로그램을 계속 실행해 두세요. 두 그룹이 CPU를 사용하는 동안 약 10초가 지나면 `Baseline ready`가 표시됩니다.
+4. **Weight**에서 현재와 다른 가중치를 선택합니다. 예를 들어 **Balanced → Weight to App**으로 바꾸면 커널 적용값은 Agent/App 100/100에서 100/400이 됩니다. **Monitor → All Groups**로 돌아가 약 10초 기다리면 `Before`와 `After`에 각각 측정 시간, 두 그룹의 CPU 시간 비율, 적용 가중치가 표시됩니다. 각 비율의 분모는 해당 구간에 두 그룹이 사용한 CPU 시간의 합입니다. 변경 시점을 걸친 표본은 제외합니다. 두 그룹 모두 유휴이거나 측정 대상이 바뀌면 화면의 사유를 확인하고 새 기준 구간이 준비된 뒤 다시 변경하세요. Custom에서는 좌·우로 비율을 조정하고 **Apply**를 선택합니다.
 5. **Stop**에서 Chrome 인스턴스를 선택하고 **Stop Instance**를 확정합니다. Chrome이 종료되고 Codex는 계속 실행됩니다. Chrome을 다시 실행한 뒤 브라우저 창을 닫아도 ARG가 종료를 감지합니다.
-6. Chrome을 한 번 더 실행한 뒤 **Exit → Stop All and Exit**를 선택합니다. 관리 프로그램이 있으면 **Cancel**이 먼저 선택됩니다. 모두 종료하려면 **Stop All and Exit**를 직접 선택하세요. 관리 프로그램이 0개일 때는 Enter로 바로 종료할 수 있습니다.
+6. Chrome을 다시 실행하고 **Exit**를 엽니다. 메뉴에는 **Cancel**과 **Stop All and Exit**가 있습니다. 관리 프로그램이 있으면 기본 선택은 **Cancel**입니다. 이때 **Enter**를 누르거나 **Esc**로 돌아가면 두 프로그램이 계속 실행됩니다. 둘 다 닫고 셸로 돌아가려면 **Stop All and Exit**를 직접 선택하세요. 관리 프로그램이 0개면 이 항목이 기본 선택입니다.
 
 전체 종료 뒤 셸의 종료 코드는 0이었고 외부 시험 프로세스와 파일은 유지됐습니다. [UTM 관측 기록과 검증 범위](https://github.com/sys-arg/arg-ubuntu/blob/0fb2e6309560d6a62d232ee423c8a78b8ff2ee23/docs/acceptance-tests.md#2026-12-19-utm-제출-후보-실제-인수)
 
@@ -141,7 +141,7 @@ flowchart LR
 
 ## 코드 규모와 시스템 프로그래밍 구현
 
-**C 코드 11,681줄**입니다. 제출 태그 `v1.0.0`의 소스 아카이브 루트에서 `cloc --include-lang=C .`를 실행했습니다. cloc 1.98 기준 C 파일 27개의 `code` 열이며, 빈 줄 766개와 주석 194줄은 별도 집계됩니다.
+**제품 C 코드 11,869줄**입니다. 제출용 `main`의 저장소 루트에서 `cloc --include-lang=C .`로 재현할 수 있습니다. 개발 브랜치에서는 `cloc --include-lang=C src`로 제품 소스만 집계합니다. cloc 1.98 기준 C 파일 27개의 `code` 합계이며 빈 줄 776개와 주석 196줄은 별도 집계됩니다.
 
 ### 주요 시스템 콜
 
@@ -180,7 +180,16 @@ App 우선에서는 Balanced보다 App CPU 비중이 28.98%p 높아졌습니다.
 
 Ubuntu 24.04 ARM64의 새 환경에서 빌드 의존성을 설치하고 Codex CLI 0.179.0과 Google Chrome 159.0.8154.112의 설치 및 버전 출력을 확인했습니다. UTM X11에서는 기존 설치본으로 Codex 로그인 화면과 Chrome 창을 열고, 네 가지 CPU 정책, 두 그룹의 Monitor 집계, Chrome 선택 종료·재실행·자연 종료를 확인했습니다. 두 창이 열린 상태에서 전체 종료 후 셸의 종료 코드는 0이었고 터미널 속성과 Controller 잠금이 복구됐습니다. GUI 환경 변수를 제거한 실행에서는 두 프로그램의 설치 경로와 데스크톱 터미널 안내가 표시됐습니다. Codex 계정 인증과 온라인 응답은 검수 범위 밖입니다.
 
-개발 커밋에서 클린 빌드, Help, C 테스트 실행 파일 17종과 PTY 테스트 30건이 통과했습니다. [개발 테스트](https://github.com/sys-arg/arg-ubuntu/tree/7474f04a127a753d5dbd73be42fbc7b93929f143/tests)
+가중치 비교와 종료 메뉴는 UTM에서 Codex 로그인 화면과 Chrome 페이지를 열어 확인했습니다. 각 프로그램의 `/proc/<PID>/cgroup`이 systemd가 보고한 관리 scope와 일치했습니다. 종료 메뉴에서 **Cancel**을 누른 뒤 두 프로그램이 유지됐고, **Stop All and Exit**를 선택한 뒤에는 관리 scope가 0개였으며 터미널 설정이 복원됐습니다.
+
+| All Groups에 표시된 구간 | Agent/App 가중치 | Agent CPU 시간 비율 | App CPU 시간 비율 |
+| --- | ---: | ---: | ---: |
+| Before · 10.3초 | 100/100 | 2.9% | 97.1% |
+| After · 10.4초 | 100/400 | 25.4% | 74.6% |
+
+위 수치는 별도 부하를 주지 않은 한 세션의 화면 관측값입니다. CPU 경합에서 Chrome 클릭 지연과 Codex 작업량을 측정한 결과는 [성능 평가](#성능-평가)에 있습니다.
+
+개발 커밋 `1b13d12`에서 클린 빌드, Help, C 테스트 실행 파일 17종과 PTY 테스트 30건이 통과했습니다. [개발 테스트](https://github.com/sys-arg/arg-ubuntu/tree/1b13d1247f9725daa509944c07d8e2193c3c3a02/tests)
 
 <details>
 <summary>개발 테스트 재현 명령</summary>
@@ -190,7 +199,7 @@ Python 3는 개발용 PTY 테스트에서 사용합니다.
 ```bash
 git clone -b dev https://github.com/sys-arg/arg-ubuntu.git arg-ubuntu-dev
 cd arg-ubuntu-dev
-git switch --detach 7474f04a127a753d5dbd73be42fbc7b93929f143
+git switch --detach 1b13d1247f9725daa509944c07d8e2193c3c3a02
 sudo apt install python3
 make clean && make
 ./arg --help
