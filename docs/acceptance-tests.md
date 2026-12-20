@@ -328,3 +328,157 @@ Custom 65:35의 325/175는 최종 후보 종료 후 수집에서도 확인했다
 `DEFERRED` 항목은 자동 설치와 복잡한 설치 승인·인증·재시도·부분 완료, 지원 프로그램 전체 조합, Keep Programs 및 재실행 복구, 복잡한 예외 조건과 추가 GUI 환경이다. [Issue #45 검증 범위](https://github.com/sys-arg/arg-ubuntu/issues/45#issuecomment-7350317531) · [Issue #46 후속 범위](https://github.com/sys-arg/arg-ubuntu/issues/46)
 
 통합 제품은 #24 담당 B에게 전달할 수 있다. CPU 경합, App 평균/P95 응답 지연, Agent 처리량, 유휴 CPU 활용과 Controller 오버헤드의 벤치마크 도구·실측은 #24에서 다룬다. 같은 Linux 계정의 실제 인수와 성능 실험은 순차 실행한다. [Issue #24](https://github.com/sys-arg/arg-ubuntu/issues/24)
+
+## 2026-12-19 UTM 제출 후보 실제 인수
+
+[Issue #62](https://github.com/sys-arg/arg-ubuntu/issues/62)의 실제 호스트 검증이다. 이전 절의 후보별 결과는 보존한다. 이번 제품 SHA는 `cb4d3b5cac1edb976bb855b390bd2ee177af6de4`이며 [PR #58](https://github.com/sys-arg/arg-ubuntu/pull/58)의 종료 수정과 [PR #65](https://github.com/sys-arg/arg-ubuntu/pull/65)의 실행 안내가 통합됐다. 같은 SHA의 클린 빌드·전체 회귀는 [Issue #61 / PR #66](https://github.com/sys-arg/arg-ubuntu/pull/66)에서 수행했다. 필수 선행 [#22](https://github.com/sys-arg/arg-ubuntu/issues/22)의 Closed·Completed를 작업 전과 기록 시점에 확인했다.
+
+UTM 화면과 VM 내부에서 수집한 커널 증거를 대조했다. 아래 수치는 화면에서 전사했다. 원본 로그는 VM의 시험 디렉터리에 보관하고 계정 이름은 경로에서 `<user>`로 표기했다.
+
+| 환경 | 확인값 |
+| --- | --- |
+| OS / 아키텍처 | Ubuntu 24.04, aarch64, UTM VM |
+| 커널 / systemd User Manager | `6.8.0-151-generic` / `255.4-1ubuntu8.19` |
+| 실행 사용자 / CPU | 일반 사용자 UID 1000 / 6개 논리 CPU, affinity `0-5` |
+| 도구 | GCC 13.3.0, GNU Make 4.3, pkg-config 1.8.1, Python 3.12.3 |
+| 빌드 의존성 | libsystemd 255, ncursesw 6.4.20240113, libarchive 3.7.2, libcurl 8.5.0, openssl 3.0.13, json-c 0.17 |
+| 커널·버스 전제 | `/sys/fs/cgroup`의 cgroup v2, User Manager의 CPU controller/subtree 활성, 제품 `sd_bus_open_user` 연결·사용자 Manager 검증 성공 |
+| GUI | tty1에서 실제 `startx`로 Xorg `:1`과 xterm을 시작하고 Openbox 사용. `xdpyinfo` 연결 성공, xterm `/usr/bin/xterm`. Wayland 소켓은 없음 |
+| 제품 사본 | VM `/tmp/arg62-vm-1219`, 위 dev SHA의 별도 detached worktree |
+| 격리 및 증거 | VM `/tmp/arg62.23WcChuM`; XDG state/data/config 및 `CODEX_HOME` 분리. 해당 디렉터리들은 0700. 실제 HOME과 기존 설치본은 유지 |
+
+환경 점검 `tests/integration/check_environment.sh`는 기존 ARG slice 세 개 때문에 종료 코드 `1`과 기존 Unit 검토 경고를 냈다. 이를 자동 PASS로 바꾸지 않았다. 시작 전 `baseline.txt`의 세 slice가 모두 `populated 0`이고 개별 ARG scope·같은 사용자의 ARG 프로세스·잠금 보유자가 없음을 수동 대조한 뒤 순차 실행했다. 같은 UID에서 성능 실험이나 다른 ARG 통합 테스트를 병행하지 않았다.
+
+시험 준비 중 부모 임시 디렉터리가 0775여서 제품이 State I/O `result 5 / errno 1`로 시작을 거절했다. `strace`로 해당 경로의 모드를 확인하고 시험 디렉터리만 0700으로 수정한 뒤 시작했다. 이는 시험 준비 오류이며 제품 결함으로 집계하지 않았다. 전역 설정·패키지·사용자 프로필을 변경하지 않았다.
+
+## UTM 콘솔 판정 및 연속 GUI 시나리오
+
+먼저 GUI가 없는 tty1에서 같은 제품을 실행했다. Codex는 실제 설치 경로와 함께 `Installed / Not ready`, `No X11 display (DISPLAY is unset). Open ARG from a GUI terminal.`을 표시했다. Chrome도 GUI 부재 사유와 탐색 경로를 표시했다. Codex Run은 `Request: Unavailable`로 거절되고 실행 수는 0이었다. Claude Code·VS Code는 미설치이며 Run 미지원 안내가 표시됐다. 콘솔의 Stop All and Exit는 종료 코드 0이었다.
+
+확인한 Codex 설치 경로는 `/home/<user>/.codex/packages/standalone/releases/0.174.0-aarch64-unknown-linux-musl/bin/codex`, Chrome은 `/opt/google/chrome/google-chrome`이다. 즉 이번 VM의 Codex 표시는 실제 설치본을 발견한 결과였다. 조회 불확실 상태를 강제로 만들어 확인한 것은 아니다.
+
+아래 GUI 절차는 제품을 중간에 재시작하지 않은 한 세션이다. 시각은 2026-12-19 KST이고 Activity Log의 UTC에는 9시간을 더했다. 셸 프롬프트 시각은 이전 명령 종료 때 값일 수 있으므로 제품 사건 시각과 구분했다.
+
+| 시각 / 단계 | 실제 조작과 결과 |
+| --- | --- |
+| 15:34:27 시작 | `script -qefc ./arg .../evidence/tui.log`; Balanced, 실행 수 0, Registry 2/4 Ready |
+| 15:34:46 Codex Run | Run → Agent → Codex. 별도 `ARG Codex` xterm에 로그인 방식 선택 화면 표시, ARG Running·실행 수 1 |
+| 독립 입력 | Codex 창에서 Down으로 로그인 방식 선택만 이동. ARG의 Codex 메뉴 선택은 유지. 로그인·약관 동의·코딩 요청은 수행하지 않음 |
+| 15:37:51 Chrome Run | Run → App → Chrome. Google 메인 페이지의 새 GUI 창 표시, 두 프로그램 Running·실행 수 2 |
+| 15:41:10 / 15:42:02 / 15:42:52 | Weight to App / Weight to Agent / Custom 적용 성공. 아래 커널 값과 대조 |
+| Monitor / Resize | All Groups에서 각 1 running / 1 monitored. Openbox 창 메뉴로 최대화·Restore 후 TUI 배치와 갱신 유지 |
+| 선택 Stop 취소 | Chrome의 실행 ID·Main PID 29456 확인. 확인 화면의 기본 Cancel을 실행하자 두 인스턴스가 계속 Running |
+| 15:47:22 → 15:47:23 선택 Stop | Chrome Stop Instance. Stopping → Exited, `termination and cleanup confirmed`; Codex 유지·실행 수 1 |
+| 15:49:11 → 15:49:46 재실행·자연 종료 | 새 Chrome Running 후 해당 창에서 Ctrl+Shift+W. 별도 Stop 요청 없이 Exited·실행 수 1 |
+| 15:50:56 재실행 | 전체 종료 시험을 위해 Chrome을 다시 Run. Codex와 Chrome 실행 수 2 |
+| 15:51:22 전체 종료 완료 | Exit → Stop All and Exit. 두 창이 닫히고 셸 복귀, `script` 종료 코드 0 |
+| 15:54:33 사후 수집 | 개별 ARG scope 없음, 세 slice `populated 0`, 외부 비교 PID 동일성 유지 |
+
+App 가중치와 선택 Stop의 첫 요청에서 `Request: Busy`가 관측됐고 같은 요청을 재시도했을 때 성공했다. Busy의 원인은 이번 화면 관측만으로 확정하지 않았다. 이를 첫 요청부터 성공한 것으로 기록하지 않으며, 핵심 경로의 최종 성공과 별개인 후속 확인 사항으로 남긴다.
+
+## UTM PID·scope·자원 원본 대조
+
+`collect_evidence.sh`로 `systemctl --user show`의 ControlGroup, 각 scope의 `cgroup.procs`·`cpu.stat`·`memory.current`, 선택한 PID의 `/proc/<PID>/stat`·`cgroup`을 읽었다. 공통 cgroup 경로는 `/user.slice/user-1000.slice/user@1000.service/arg.slice`이며 다음 표의 경로는 그 뒤에 이어진다.
+
+| 대상 | PID / PPID / start time ticks | ControlGroup 및 /proc 소속 |
+| --- | --- | --- |
+| Codex xterm | `29333 / 29329 / 763359` | `/arg-agent.slice/arg-codex-7e7042b9bdb412de486c5a93b9817286.scope` |
+| 실제 Codex 실행 파일 | `29334 / 29333 / 763366` | 위 Codex scope와 일치 |
+| 첫 Chrome Main PID | `29456 / 29329 / 781803` | `/arg-app.slice/arg-chrome-390cc44c954e10008bef86d0f9520601.scope` |
+| 외부 비교 `sleep 3600` | `29188 / 29094 / 750639` | ARG 계층 밖 `/user.slice/user-1000.slice/session-1.scope` |
+
+15:44:45와 선택 Stop 이후 15:48:11 수집에서 Codex의 두 PID/start time/소속 및 외부 비교 PID가 그대로 유지됐다. 종료한 첫 Chrome Unit은 `LoadState=not-found ActiveState=inactive SubState=dead`, `systemctl exit=0`이었다. 수집기는 이 Unit에 카운터가 없으므로 종료 코드 1을 냈다. 이는 실제 부재 속성과 대조했으며 조회 실패 일반을 종료 증거로 해석한 것이 아니다.
+
+자연 종료한 두 번째 Chrome의 실행 ID는 `47041cced6b5acae406598f4a547deff`이다. 15:50:30 조회에서 이 scope도 같은 not-found/inactive/dead 상태였다. 전체 종료 전 세 번째 Chrome 실행 ID는 `459509bf0d1f67fb6d4130692b3121fd`였다. 재실행한 Chrome들의 PID/start time은 별도로 전사하지 않았으므로 첫 Chrome의 PID 증거와 혼동하지 않는다.
+
+| 정책 | Controller Applied Agent / App | 실제 slice cpu.weight Agent / App |
+| --- | --- | --- |
+| Balanced | 100 / 100 | 100 / 100 |
+| Weight to App | 100 / 400 | 100 / 400 |
+| Weight to Agent | 400 / 100 | 400 / 100 |
+| Custom 77:23 | 385 / 115 | 385 / 115 |
+
+15:44:45 원본 수집의 Codex scope `memory.current`는 `277835776` bytes(약 265.0 MiB), Chrome은 `844582912` bytes(약 805.5 MiB)였다. 후속 Monitor에는 Agent 264.9 MiB, App 805.4~805.5 MiB가 표시됐다. 메모리는 다른 시점의 값이므로 byte 단위 동시 일치를 주장하지 않는다. 같은 원본의 `cpu.stat usage_usec`는 Agent `2075133`, App `14285348`이며, 후속 유휴 Monitor에서 CPU Usage 0.0% 또는 App 0.1~0.2%를 관찰했다. 정확히 정렬한 두 샘플의 CPU 사용률 수치 검증은 이번에 수행하지 않았다. Idle / N/A와 미세한 사용량에서 App Share 100% 표시는 관측값이며 CPUWeight의 77:23과 같은 의미가 아니다.
+
+## UTM 종료·보호 및 회귀 검증
+
+| 항목 | 결과 및 근거 |
+| --- | --- |
+| 정상 종료·터미널 복원 | ARG를 감싼 `script -e` 종료 코드 0. `stty -g` 전후 파일을 `cmp`한 결과 0 |
+| 관리 scope 점유 해제 | 사후 수집 코드 0. 개별 ARG scope가 없고 Agent/App/상위 slice 모두 `populated 0`, `cgroup.procs` 비어 있음 |
+| 확인했던 PID 회수 | `ps -p 29329,29333,29334,29456 -o pid,ppid,stat,comm`에 헤더만 출력. ARG 및 위 관리 PID·좀비가 관측되지 않음 |
+| 전용 프로필 정리 | `find /run/user/1000/arg -maxdepth 2 -type d`에는 루트 디렉터리만 남음. launch별 디렉터리 없음 |
+| 잠금 해제 | 기존 0600 `controller.lock`을 확인한 뒤 `flock -n /run/user/1000/arg/controller.lock true` 반환값 0 |
+| 외부 프로세스 보호 | 15:54:33 수집에서 PID 29188/start time 750639/PPID 29094/독립 cgroup 유지. 이후 시험자가 `jobs -l`로 해당 sleep 작업을 확인하고 `kill %1; wait %1`로 정리 |
+| 시험 파일 보호 | 전후 canary SHA-256 동일: `ae6f6f77fabe2961eea5baeaf3bf6b8a461ea1599adb4c534330015830bdc453` |
+| 사용자 실제 프로필 | Codex는 빈 시험 `CODEX_HOME`의 로그인 화면까지만 사용. Chrome은 제품의 실행별 프로필 사용. 실제 인증·개인 프로필을 시험 대상으로 삼지 않음 |
+| VM 제품 빌드 | 새 worktree에서 `make` 반환값 0. 이번 문서 변경으로 제품 바이너리를 변경하지 않음 |
+| Registry ARM64 회귀 | 아래 빌드 0, 실행 0, `Application Registry tests passed`. 원래 PR #56 단언 실패는 이번 VM 후보에서 재현되지 않음 |
+
+```bash
+# VM /tmp/arg62-vm-1219, 일반 사용자. v는 아래 설명한 증거 폴더 링크
+# 제품 시작 전 (기존 빈 slice 검토 경고로 environment는 코드 1)
+tests/integration/check_environment.sh > v/environment.txt
+# 두 프로그램 실행 중
+tests/integration/collect_evidence.sh \
+  --unit arg-codex-7e7042b9bdb412de486c5a93b9817286.scope \
+  --unit arg-chrome-390cc44c954e10008bef86d0f9520601.scope \
+  --pid 29333 --pid 29334 --pid 29456 --external-pid 29188 > v/running.txt
+# 실제 제품 인수 종료 후 (after 수집 코드 0)
+tests/integration/collect_evidence.sh --external-pid 29188 > v/after.txt
+# 제품과 동시에 실행하지 않은 Registry 회귀
+make -sf tests/Makefile tests/.build/test_application_registry
+tests/.build/test_application_registry > v/registry.txt 2>&1
+```
+
+실제 사용한 `v`는 시험 worktree에서 `/tmp/arg62.23WcChuM/evidence`를 가리키는 임시 링크다. 증거 수집 스크립트 자체는 저장소의 원래 경로로 실행했다. 처음 스크립트를 외부 심볼릭 링크로 실행한 `before.txt`는 Git HEAD 조회 실패 때문에 코드 1이었고, `balanced.txt`부터 원래 경로로 다시 수집했다. 이 수집 준비 오류와 UTM 키 전송 중 오입력은 제품 실패로 집계하지 않았다.
+
+VM에 보관한 주요 파일은 `environment.txt`, `baseline.txt`, `balanced.txt`, `app.txt`, `agent.txt`, `custom.txt`, `running.txt`, `selected.txt`, `natural.txt`, `after.txt`, `stty-before.txt`, `stty-after.txt`, `registry.txt`, `tui.log`, `canary`다. 이 디렉터리는 `/tmp`이므로 VM 재시작·청소에 대한 영구 보존을 보장하지 않는다. 원본 전송·공개 없이 이번 기록과 화면 관측으로 결과를 검토한다.
+
+## UTM 이번 후보의 판정과 남은 한계
+
+| 범위 | 판정 | 판단 |
+| --- | --- | --- |
+| 핵심 연속 시나리오 | PASS | 같은 ARG 세션에서 두 실제 창, 독립 입력, 커널 가중치, Monitor, 선택 Stop, 재실행·자연 종료, 두 프로그램 Stop All and Exit를 관찰 |
+| 기본 콘솔 오류·실제 설치 탐색 | PASS | 설치 경로와 GUI 없음 원인·조치 표시, 콘솔 Run 거절·실행 수 0 |
+| 선택 종료의 다른 인스턴스 보존 | PASS | Codex 두 PID/start time/cgroup 전후 일치 |
+| 전체 종료·자원 점유·프로필·잠금·외부 보호 | PASS | 위 실제 커널·프로세스·파일·터미널 증거 범위 |
+| Registry 단언 실패 | PASS(이번 재실행) | 해당 테스트 실행은 통과. 이전 실패의 근본 원인은 미확정이며 Ready 조건·Registry 제품 코드를 바꾸지 않음 |
+| 두 Lifecycle 결함의 강제 예외 | NOT TESTED(실제 VM) | 정상 종료 성공만으로 inactive/MISSING+살아 있는 메인, 과거 정리 실패 혼입의 강제 재현을 대체하지 않음. PR #58의 결정적 fixture 회귀와 구분 |
+| Monitor 정밀 CPU 수치·조회 불확실·빈 그룹 UI | NOT TESTED | 실제 카운터·메모리·유휴 표시와 종료 후 빈 커널 그룹은 확인. 정렬된 CPU 샘플 계산·강제 조회 실패·종료 후 빈 Monitor 화면은 별도 확인 필요 |
+| Pending 중 입력·Resize의 세부 중첩 | NOT TESTED | 정상 상태에서 메뉴 입력·창 크기 변경과 갱신은 확인. Pending 경계의 동시성은 기존 PTY 회귀 근거만 있음 |
+| 이전 간헐적 프로필 정리 타임아웃 | NOT TESTED(원인) | 이번 실제 프로필 정리는 성공. 기존 간헐적 실패를 해결했다고 단정하지 않음 |
+| Busy 최초 요청 | NOT TESTED(원인) | App Weight·선택 Stop에서 Busy 후 재시도 성공. 원인은 추가 분석 대상 |
+| 별도 검토자의 독립 리뷰 | NOT TESTED | 이번 수행·기록 세션의 자체 대조이며 독립 검토자 리뷰를 주장하지 않음 |
+| 범위 밖 기능 | DEFERRED | 자동 설치, Keep Programs, 추가 프로그램·GUI 백엔드, 본 성능 실험·릴리즈는 #62 범위 밖 |
+
+이번 인수로 최신 후보의 핵심 정상 경로와 종료·외부 보호의 실제 증거를 추가했다. 위 NOT TESTED 항목 및 과거 후보의 실패 기록은 그대로 남긴다. 제출 README의 지원 범위·제약은 [#63](https://github.com/sys-arg/arg-ubuntu/issues/63), main·Release는 [#64](https://github.com/sys-arg/arg-ubuntu/issues/64)에서 이 결과를 참조한다.
+
+## 2026-12-20 UTM 전체 종료 재검증
+
+제품은 제출 README와 수동 설치 안내를 포함한 dev `e70dde461ff06b97c5b2004375aff243e84a5f3a`다. UTM Ubuntu 24.04.4 ARM64, Xorg/Openbox, 일반 사용자 UID 1000에서 동일 SHA의 새 작업 트리로 `make -s -j4`를 실행했다. 이 SHA의 클린 빌드와 개발 회귀는 [PR #66](https://github.com/sys-arg/arg-ubuntu/pull/66)에 기록했다.
+
+### 시간 초과 관측과 복구
+
+앞선 동일 후보의 성능 예비 시행 `pc`에서 첫 전체 종료는 두 프로그램 중 하나만 정리됐다고 보고했다. Chrome이 `Unknown`인 동안 `Lifecycle Stop (result 5, errno 110)`이 게시됐고, 이후 해당 인스턴스가 `Exited`로 바뀌는 것을 확인했다. Exit 화면에서 `Stop All and Exit`를 다시 선택한 뒤 기록된 프로세스와 관리 scope 및 Controller가 사라진 것을 확인했다. 해당 첫 요청은 실패로 기록한다. 시간 초과의 원인과 과거 프로필 정리 실패와의 관계는 미확정이며 [Issue #57](https://github.com/sys-arg/arg-ubuntu/issues/57)에서 추적한다.
+
+### 재검증 절차와 결과
+
+각 시행에서 실제 TUI의 Run으로 Codex와 Chrome을 실행했다. 두 관리 인스턴스를 확인하고, 논리 CPU 2와 4의 로컬 GCC·Chrome 작업을 5초 워밍업 후 30초 동안 실행했다. 이어 TUI의 `Exit → Stop All and Exit`를 선택했다. 시험 디렉터리와 Chrome 프로필을 분리했고, 앞 시행의 정리를 확인한 뒤 다음 시행으로 넘어갔다.
+
+| 시행 | 적용 정책 (Agent/App) | Chrome 지연 주입 | 유효 클릭 | 첫 전체 종료 요청 |
+| --- | --- | ---: | ---: | --- |
+| stop1 | Balanced (100/100) | 150 ms | 37/37 | 종료 및 정리 확인 |
+| stop2 | Balanced (100/100) | 0 ms | 37/37 | 종료 및 정리 확인 |
+| stop3 | App 우선 (100/400) | 0 ms | 37/37 | 종료 및 정리 확인 |
+
+각 시행의 요청 직전 TUI에는 `Active Programs: 2`가 표시됐다. 세 시행 모두 첫 요청 후 제품이 종료됐고 [Phase B 수집기](https://github.com/sys-arg/arg-ubuntu/pull/56)의 `finalize`가 `cleanup.ok=true`를 기록했다. 수집기는 시작 시 기록한 PID·start time의 소멸, 관리 scope 부재, 전용 프로필 정리 및 빈 ARG slice를 확인한다. 최종 점검에서 ARG·Chrome·Codex 실행 프로세스와 개별 관리 scope가 남지 않았고, `/run/user/1000/arg` 아래 실행별 프로필 디렉터리는 없었다. `flock -n /run/user/1000/arg/controller.lock true`로 잠금을 다시 획득했다.
+
+제품 종료 후 같은 작업 트리에서 다음 Registry 테스트를 빌드하고 실행했다. 두 명령이 통과했고 `Application Registry tests passed`가 출력됐다.
+
+```bash
+make -s -f tests/Makefile tests/.build/test_application_registry
+tests/.build/test_application_registry
+```
+
+재검증한 종료 경로는 세 번 모두 통과했다. 앞서 관측한 시간 초과의 원인은 #57에 남긴다. 강제 예외 재현과 Monitor의 정밀 동시 샘플 대조는 이 시험 범위에 포함되지 않았다. 원본은 VM의 `/tmp/arg-final-runs` 아래 `pc`, `stop1`, `stop2`, `stop3`에 보관했다. 시행별 `stop-1.txt`, `tty.log`, `trial.json`, `cleanup.json`으로 실행·종료 증거를 대조할 수 있다.
