@@ -491,10 +491,11 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(self.resize(20, 6, "Install Codex CLI"), scrolled)
         self.resize(80, 24, "Return to help topics", "xterm", "and X11.")
         self.press(ESC, "> Installation", "Keyboard and Display")
-        self.press(ESC + END + ENTER, "EXIT ARG", "Keep Programs", "Stop All and Exit", "> Cancel")
+        menu = self.press(ESC + END + ENTER, "EXIT ARG", "Stop All and Exit", "> Cancel")
+        self.assertNotIn("Keep Programs", menu)
         self.press(ENTER, "SELECT A FEATURE")
         self.assertEqual(self.requests, [])
-        self.press(ENTER + HOME + DOWN + ENTER, "Exit request: Pending")
+        self.press(ENTER + HOME + ENTER, "Exit request: Pending")
         partial = self.publish(b"e", "Exit request: Partially complete", "One scope is still running",
                                "Codex CLI: Lifecycle Stop (result 5, errno 110)",
                                "Current instance status", "Scope stop failed")
@@ -506,11 +507,11 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(self.requests, ["exit 2", "exit 2"])
         self.expect_exit(b"x")
 
-    def test_keep_programs_waits_for_controller(self):
+    def test_escape_from_exit_menu_preserves_programs(self):
         self.start()
-        self.press(END + ENTER + HOME + ENTER, "Exit request: Pending")
-        self.assertIsNone(self.process.poll())
-        self.assertEqual(self.requests, ["exit 1"])
+        self.press(END + ENTER, "> Cancel")
+        self.press(ESC, "SELECT A FEATURE")
+        self.assertEqual(self.requests, [])
         self.expect_exit()
 
     def test_return_to_main_while_stop_all_continues(self):

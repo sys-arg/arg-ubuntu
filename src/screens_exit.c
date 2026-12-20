@@ -54,12 +54,11 @@ void screens_exit_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Screen
         }
         return;
     }
-    screen_choice(view, "Keep Programs", "Requires Keep Programs support");
     screen_choice(view, "Stop All and Exit", "Stop managed programs, then exit");
     screen_choice(view, "Cancel", "Return to main menu");
     screen_request(view, "Exit request", &exit->request, ui->exit_id);
     if (exit->request.state == ARG_REQUEST_PARTIAL || exit->request.state == ARG_REQUEST_FAILED) {
-        screen_text(view, "Choose an exit mode again to retry, or Cancel to return to Main.");
+        screen_text(view, "Choose Stop All and Exit to retry, or Cancel to return to Main.");
         screens_current_instance_errors(snapshot, view);
     } else {
         screen_text(view, "Save work before stopping programs.");
@@ -77,7 +76,7 @@ void screens_exit_action(Screens *ui, const ArgTuiSnapshot *snapshot,
     } else {
         ArgControllerRequest request = {
             .kind = ARG_CTL_EXIT,
-            .data.exit = choice == EXIT_CHOICE_KEEP ? ARG_EXIT_KEEP_PROGRAMS : ARG_EXIT_STOP_ALL,
+            .data.exit = ARG_EXIT_STOP_ALL,
         };
         if (screen_submit(ui, ctl, request, &ui->exit_id))
             ui->exit_mode = request.data.exit;

@@ -152,7 +152,7 @@ class ControllerPtyTest(unittest.TestCase):
         self.assertEqual(self.process.stderr.readline(), b"ownership restored\n")
         os.write(self.master, b"\x1bOF\r")
         self.read_until(b"Stop All and Exit")
-        os.write(self.master, b"\x1bOH\x1bOB\r")
+        os.write(self.master, b"\r")
         self.expect_exit(b"")
 
     def test_input_and_resize_while_process_poll_is_blocked(self):
