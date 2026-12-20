@@ -409,6 +409,10 @@ static ArgResult pump(void *context)
         return ARG_OK;
     switch (action) {
     case 'm':
+        view->comparison = (ArgWeightComparison){
+            .state = ARG_COMPARE_READY, .previous = {100, 100}, .current = {100, 400},
+            .before = {.agent_share = 55, .seconds = 10.1}, .after = {.agent_share = 22, .seconds = 10.2}
+        };
         view->agent_metrics = (ArgGroupMetrics){
             .running = 0, .monitored = 2, .cpu_percent = {ARG_METRIC_VALID, 125.5},
             .cpu_share = {ARG_METRIC_VALID, 86.0}, .memory_mib = {ARG_METRIC_VALID, 31.0},

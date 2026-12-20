@@ -437,7 +437,9 @@ class ScreensPtyTest(unittest.TestCase):
                            "1 running / 1 monitored", "Idle / N/A")
         rows = [row for row in table.splitlines() if row.lstrip().startswith(("Agent ", "App ")) and "monitored" in row]
         self.assertEqual(len(rows), 2)
-        self.publish(b"m", "125.5%", "86.0%", "31.0 MiB")
+        self.publish(b"m", "125.5%", "86.0%", "31.0 MiB", "Before", "55.0%", "45.0%",
+                     "After", "22.0%", "78.0%", "100/400")
+        self.resize(80, 24, "Before", "After", "22.0%", "78.0%")
         self.resize(60, 20, "CPU Usage: 125.5%", "Observed CPU Share: Agent 86.0%", "Active Memory: 31.0 MiB")
         conflict = self.publish(b"u", "CPU Usage: Unavailable", "Active Memory: Unavailable")
         self.assertEqual(conflict.count("CPU Usage: Unavailable"), 2)
