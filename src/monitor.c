@@ -19,7 +19,24 @@ typedef struct {
     uint64_t usage_usec;
 } Baseline;
 
+/* Production samples are at least one second apart. Ten intervals cover
+ * the window; scan newest first so scheduler jitter cannot shorten it. */
+#define WINDOW_INTERVALS 10
+#define WINDOW_USEC (WINDOW_INTERVALS * SAMPLE_INTERVAL_USEC)
+#define MAX_INTERVAL_USEC (2 * SAMPLE_INTERVAL_USEC)
+
+typedef struct {
+    uint64_t elapsed;
+    double agent_delta, app_delta;
+} CpuInterval;
+
 struct ArgMonitor {
+    CpuInterval history[WINDOW_INTERVALS];
+    size_t history_count;
+    uint64_t history_end;
+    bool weights_verified;
+    bool skip_interval;
+    ArgWeightComparison comparison;
     Baseline *baselines;
     size_t baseline_count;
     uint64_t last_usec;
@@ -31,6 +48,7 @@ typedef struct {
     ArgGroupMetrics metrics;
     double cpu_delta;
     double memory_bytes;
+    bool new_scope;
 } GroupSample;
 
 static void free_baselines(Baseline *baselines, size_t count)
@@ -177,6 +195,8 @@ static void sample_cpu(const ArgMonitor *monitor, const ArgScope *scope,
                        GroupSample *group, uint64_t elapsed, uint64_t usage)
 {
     const Baseline *previous = find_baseline(monitor, scope);
+    if (!previous)
+        group->new_scope = true;
     uint64_t delta;
     if (previous && arg_metrics_cpu_delta(previous->usage_usec, usage, elapsed, &delta))
         group->cpu_delta += (double)delta;
@@ -204,6 +224,134 @@ static void finish_groups(ArgMonitor *monitor, GroupSample groups[2], uint64_t e
             !arg_metrics_cpu_share(group->cpu_delta, total, &metrics.cpu_share.value))
             metrics.cpu_share.state = ARG_METRIC_IDLE;
         monitor->groups[i] = metrics;
+    }
+}
+
+static ArgComparisonState read_window(const ArgMonitor *monitor, ArgCpuWindow *out)
+{
+    uint64_t duration = 0;
+    double agent = 0, app = 0;
+    for (size_t i = monitor->history_count; i > 0; --i) {
+        const CpuInterval *interval = &monitor->history[i - 1];
+        duration += interval->elapsed;
+        agent += interval->agent_delta;
+        app += interval->app_delta;
+        if (duration >= WINDOW_USEC) {
+            out->seconds = (double)duration / SAMPLE_INTERVAL_USEC;
+            return arg_metrics_cpu_share(agent, agent + app, &out->agent_share) ?
+                   ARG_COMPARE_READY : ARG_COMPARE_IDLE;
+        }
+    }
+    return ARG_COMPARE_SHORT_BEFORE;
+}
+
+ArgWeightComparison arg_monitor_comparison(const ArgMonitor *monitor)
+{
+    ArgWeightComparison result = monitor->comparison;
+    if (!monitor->weights_verified)
+        result.state = ARG_COMPARE_POLICY_UNKNOWN;
+    return result;
+}
+
+void arg_monitor_interrupt_comparison(ArgMonitor *monitor, ArgComparisonState reason)
+{
+    monitor->history_count = 0;
+    monitor->skip_interval = true;
+    monitor->comparison.state = reason;
+    monitor->comparison.baseline_ready = false;
+}
+
+void arg_monitor_observe_weights(ArgMonitor *monitor, const ArgWeights *verified)
+{
+    if (!verified) {
+        monitor->weights_verified = false;
+        return;
+    }
+    ArgWeightComparison *comparison = &monitor->comparison;
+    bool resumed = !monitor->weights_verified;
+    monitor->weights_verified = true;
+    if (comparison->current.agent == verified->agent && comparison->current.app == verified->app) {
+        if (resumed) {
+            comparison->baseline_ready = false;
+            monitor->history_count = 0;
+            monitor->skip_interval = true;
+            if (comparison->state == ARG_COMPARE_COLLECTING)
+                comparison->state = ARG_COMPARE_DATA_GAP;
+            else if (!comparison->previous.agent)
+                comparison->state = ARG_COMPARE_WARMUP;
+        }
+        return;
+    }
+
+    ArgWeights previous = comparison->current;
+    *comparison = (ArgWeightComparison){.previous = previous, .current = *verified,
+                                        .state = ARG_COMPARE_WARMUP};
+    if (previous.agent) {
+        comparison->state = read_window(monitor, &comparison->before);
+        if (comparison->state == ARG_COMPARE_READY)
+            comparison->state = ARG_COMPARE_COLLECTING;
+    }
+    monitor->history_count = 0;
+    monitor->skip_interval = true; /* The boundary interval can contain both policies. */
+}
+
+static void record_comparison(ArgMonitor *monitor, const GroupSample groups[2],
+                              size_t count, uint64_t now, uint64_t elapsed)
+{
+    ArgWeightComparison *comparison = &monitor->comparison;
+    const ArgGroupMetrics *agent = &groups[ARG_GROUP_AGENT].metrics;
+    const ArgGroupMetrics *app = &groups[ARG_GROUP_APP].metrics;
+    if (agent->cpu_percent.state == ARG_METRIC_UNAVAILABLE ||
+        app->cpu_percent.state == ARG_METRIC_UNAVAILABLE) {
+        arg_monitor_interrupt_comparison(monitor, ARG_COMPARE_DATA_GAP);
+        return;
+    }
+    if (!agent->monitored || !app->monitored) {
+        arg_monitor_interrupt_comparison(monitor, ARG_COMPARE_NEED_GROUPS);
+        return;
+    }
+    if (monitor->sampled) {
+        bool targets_changed = count != monitor->baseline_count || groups[0].new_scope ||
+                               groups[1].new_scope || agent->running != monitor->groups[0].running ||
+                               app->running != monitor->groups[1].running;
+        bool late_boundary = monitor->skip_interval && comparison->state == ARG_COMPARE_COLLECTING &&
+                             now - monitor->history_end > MAX_INTERVAL_USEC;
+        if (targets_changed)
+            arg_monitor_interrupt_comparison(monitor, ARG_COMPARE_TARGET_CHANGED);
+        else if (!elapsed || elapsed > MAX_INTERVAL_USEC || late_boundary ||
+                 agent->cpu_percent.state == ARG_METRIC_SAMPLING || app->cpu_percent.state == ARG_METRIC_SAMPLING)
+            arg_monitor_interrupt_comparison(monitor, ARG_COMPARE_DATA_GAP);
+    }
+    if (!monitor->weights_verified) {
+        if (monitor->history_count && now - monitor->history_end > MAX_INTERVAL_USEC)
+            arg_monitor_interrupt_comparison(monitor, ARG_COMPARE_DATA_GAP);
+        return;
+    }
+    if (monitor->skip_interval) {
+        monitor->skip_interval = false;
+        return;
+    }
+
+    if (monitor->history_count == WINDOW_INTERVALS) {
+        memmove(monitor->history, monitor->history + 1,
+                (WINDOW_INTERVALS - 1) * sizeof *monitor->history);
+        --monitor->history_count;
+    }
+    monitor->history[monitor->history_count++] = (CpuInterval){
+        elapsed, groups[ARG_GROUP_AGENT].cpu_delta, groups[ARG_GROUP_APP].cpu_delta
+    };
+    monitor->history_end = now;
+    ArgCpuWindow window = {0};
+    ArgComparisonState state = read_window(monitor, &window);
+    comparison->baseline_ready = state == ARG_COMPARE_READY;
+    if (comparison->state == ARG_COMPARE_COLLECTING) {
+        if (state != ARG_COMPARE_SHORT_BEFORE) {
+            comparison->after = window;
+            comparison->state = state;
+        }
+    } else if (!comparison->previous.agent) {
+        comparison->state = state == ARG_COMPARE_SHORT_BEFORE ? ARG_COMPARE_WARMUP :
+                            state == ARG_COMPARE_IDLE ? ARG_COMPARE_IDLE : ARG_COMPARE_BASELINE_READY;
     }
 }
 
@@ -305,6 +453,7 @@ ArgResult arg_monitor_sample_at(ArgMonitor *monitor, const ArgScopeSnapshot *sna
         return result;
     }
 
+    record_comparison(monitor, groups, count, now_usec, elapsed);
     free_baselines(monitor->baselines, monitor->baseline_count);
     monitor->baselines = next;
     monitor->baseline_count = count;

@@ -30,7 +30,7 @@ static const struct {
         "An accepted Stop request is followed by Controller updates about actual termination.",
     }},
     {"Exit", "Understand safe exit options", {
-        "Stop All and Exit waits for confirmed termination. Keep Programs requires backend support.",
+        "Stop All and Exit waits for confirmed termination.",
         "Cancel returns to Main. A failed exit shows the reason and can be retried.",
     }},
     {"Installation and Setup", "Manage required applications", {

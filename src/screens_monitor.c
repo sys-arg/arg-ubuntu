@@ -39,6 +39,36 @@ static void show_group(ScreenView *view, const char *group, const ArgGroupMetric
         screen_line(view, "Observed CPU Share: %s", share);
 }
 
+static void show_comparison(ScreenView *view, const ArgWeightComparison *comparison)
+{
+    static const char *const messages[] = {
+        [ARG_COMPARE_POLICY_UNKNOWN] = "Waiting for verified weights",
+        [ARG_COMPARE_WARMUP] = "Collecting 10s before a weight change",
+        [ARG_COMPARE_BASELINE_READY] = "Baseline ready; change Weight to compare",
+        [ARG_COMPARE_NEED_GROUPS] = "Run an Agent and an App",
+        [ARG_COMPARE_COLLECTING] = "Collecting 10s after the weight change",
+        [ARG_COMPARE_SHORT_BEFORE] = "Too few samples before the change",
+        [ARG_COMPARE_IDLE] = "No CPU time used in the window",
+        [ARG_COMPARE_TARGET_CHANGED] = "Managed targets changed",
+        [ARG_COMPARE_DATA_GAP] = "CPU samples missing or interrupted"
+    };
+    if (comparison->state != ARG_COMPARE_READY) {
+        screen_line(view, "CPU share comparison: %s", messages[comparison->state]);
+        if (comparison->baseline_ready && comparison->previous.agent &&
+            comparison->state != ARG_COMPARE_POLICY_UNKNOWN)
+            screen_text(view, "New baseline ready. Change Weight to compare again.");
+        return;
+    }
+    screen_line(view, "CPU share         Agent     App   Weight (Agent/App)");
+    const ArgCpuWindow windows[] = {comparison->before, comparison->after};
+    const ArgWeights weights[] = {comparison->previous, comparison->current};
+    for (size_t i = 0; i < 2; ++i) {
+        screen_line(view, "%-6s %4.1fs   %5.1f%%  %5.1f%%   %" PRIu64 "/%" PRIu64,
+                    i == 0 ? "Before" : "After", windows[i].seconds, windows[i].agent_share,
+                    100.0 - windows[i].agent_share, weights[i].agent, weights[i].app);
+    }
+}
+
 void screens_monitor_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
     bool both = ui->page == SCREEN_ALL_GROUPS;
@@ -71,6 +101,7 @@ void screens_monitor_view(const Screens *ui, const ArgTuiSnapshot *snapshot, Scr
         format_metric(agent, sizeof(agent), snapshot->agent_metrics.cpu_share, "%");
         format_metric(app, sizeof(app), snapshot->app_metrics.cpu_share, "%");
         screen_line(view, "Observed CPU Share: Agent %s / App %s", agent, app);
+        show_comparison(view, &snapshot->comparison);
     }
     screen_text(view, "CPU Usage: 100% = one logical CPU. Weight applies during contention.");
     if (view->separate_menu)
