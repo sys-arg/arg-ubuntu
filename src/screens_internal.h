@@ -57,6 +57,8 @@ void screens_current_instance_errors(const ArgTuiSnapshot *snapshot, ScreenView 
 void screens_help_view(const Screens *ui, ScreenView *view);
 void screens_help_action(Screens *ui, bool back);
 
+enum { EXIT_CHOICE_KEEP, EXIT_CHOICE_STOP_ALL, EXIT_CHOICE_CANCEL };
+
 void screens_exit_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view);
 bool screens_exit_sync(Screens *ui, const ArgExitView *exit);
 void screens_exit_action(Screens *ui, const ArgTuiSnapshot *snapshot,

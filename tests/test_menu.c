@@ -105,7 +105,7 @@ static void test_run(void)
     ArgTuiSnapshot snapshot = run_snapshot();
     Screens ui = {0};
     Recorder recorder = {0};
-    screens_open(&ui, MENU_RUN);
+    screens_open(&ui, MENU_RUN, &snapshot);
     press(&ui, &snapshot, &recorder, '\n');
     assert(ui.page == SCREEN_AGENT);
     screens_sync(&ui, &snapshot);
@@ -149,7 +149,7 @@ static void test_run(void)
 static void choose_run_group(Screens *ui, const ArgTuiSnapshot *snapshot,
                              Recorder *recorder, ArgGroupId group)
 {
-    screens_open(ui, MENU_RUN);
+    screens_open(ui, MENU_RUN, snapshot);
     press(ui, snapshot, recorder, KEY_HOME);
     if (group == ARG_GROUP_APP)
         press(ui, snapshot, recorder, KEY_DOWN);
@@ -308,7 +308,7 @@ static void test_stop(void)
     ArgTuiSnapshot snapshot = {.instances = rows, .instance_count = 2};
     Recorder recorder = {0};
     Screens ui = {0};
-    screens_open(&ui, MENU_STOP);
+    screens_open(&ui, MENU_STOP, &snapshot);
     screens_sync(&ui, &snapshot);
     press(&ui, &snapshot, &recorder, '\n');
     assert(ui.page == SCREEN_STOP_CONFIRM && ui.nav[SCREEN_STOP_CONFIRM].choice == 0);
@@ -417,7 +417,7 @@ static void test_weight_exit_help(void)
     Screens ui = {0};
     ArgTuiSnapshot snapshot = {0};
     Recorder recorder = {0};
-    screens_open(&ui, MENU_WEIGHT);
+    screens_open(&ui, MENU_WEIGHT, &snapshot);
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.request.kind == ARG_CTL_APPLY_WEIGHT &&
            recorder.request.data.weight.mode == ARG_WEIGHT_TO_APP);
@@ -444,15 +444,16 @@ static void test_weight_exit_help(void)
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.request.data.weight.mode == ARG_WEIGHT_CUSTOM);
     assert(recorder.request.data.weight.custom_agent_percent == 1);
-    screens_open(&ui, MENU_HELP);
+    screens_open(&ui, MENU_HELP, &snapshot);
     press(&ui, &snapshot, &recorder, KEY_DOWN);
     press(&ui, &snapshot, &recorder, '\n');
     assert(ui.page == SCREEN_HELP_TOPIC && ui.help_topic == 1 && recorder.submitted == 4);
-    screens_open(&ui, MENU_EXIT);
+    screens_open(&ui, MENU_EXIT, &snapshot);
+    assert(ui.nav[SCREEN_EXIT].choice == EXIT_CHOICE_STOP_ALL);
     press(&ui, &snapshot, &recorder, KEY_END);
     press(&ui, &snapshot, &recorder, '\n');
     assert(ui.page == SCREEN_MAIN && recorder.submitted == 4);
-    screens_open(&ui, MENU_EXIT);
+    screens_open(&ui, MENU_EXIT, &snapshot);
     press(&ui, &snapshot, &recorder, KEY_HOME);
     press(&ui, &snapshot, &recorder, '\n');
     assert(recorder.request.kind == ARG_CTL_EXIT && recorder.request.data.exit == ARG_EXIT_KEEP_PROGRAMS);

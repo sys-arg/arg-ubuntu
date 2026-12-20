@@ -56,8 +56,13 @@ void screen_open(Screens *ui, ScreenPage page)
     ui->input_result = ARG_OK;
 }
 
-void screens_open(Screens *ui, int menu)
+void screens_open(Screens *ui, int menu, const ArgTuiSnapshot *snapshot)
 {
+    if (menu == MENU_EXIT) {
+        ui->nav[SCREEN_EXIT] = (ScreenNav){
+            .choice = screen_active_instances(snapshot) ? EXIT_CHOICE_CANCEL : EXIT_CHOICE_STOP_ALL,
+        };
+    }
     screen_open(ui, main_pages[menu]);
 }
 
@@ -218,10 +223,11 @@ void screen_request(ScreenView *view, const char *label,
         [ARG_REQUEST_PARTIAL] = "Partially complete",
         [ARG_REQUEST_FAILED] = "Failed",
     };
+    const char *prefix = view->request_busy ? "Last accepted - " : "";
     if (accepted && status->id != accepted) {
-        screen_line(view, "%s: Accepted, awaiting status", label);
+        screen_line(view, "%s%s: Accepted, awaiting status", prefix, label);
     } else if (status->state != ARG_REQUEST_NONE) {
-        screen_line(view, "%s: %s", label, names[status->state]);
+        screen_line(view, "%s%s: %s", prefix, label, names[status->state]);
         screen_error(view, "Reason", status->error);
     }
 }
@@ -266,7 +272,10 @@ void screens_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView 
     const ScreenNav *nav = current_nav(ui);
     view->selected = nav->choice;
     view->anchor = nav->anchor;
-    if (ui->input_result != ARG_OK)
+    view->request_busy = ui->input_result == ARG_BUSY;
+    if (view->request_busy)
+        screen_text(view, "Request: Busy. Request not accepted. Try again shortly.");
+    else if (ui->input_result != ARG_OK)
         screen_line(view, "Request: %s", screen_result(ui->input_result));
     switch (ui->page) {
     case SCREEN_RUN: case SCREEN_AGENT: case SCREEN_APP:

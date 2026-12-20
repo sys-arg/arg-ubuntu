@@ -567,7 +567,7 @@ static ArgResult run_tui(ArgActivityLog *log, ArgCommandHandler handler,
                     screens_key(&screens, snapshot, controller, key, (size_t)layout.width,
                                 (size_t)layout.activity.height, !layout.minimal);
                 else if (screen_enter(key))
-                    screens_open(&screens, state.selected);
+                    screens_open(&screens, state.selected, snapshot);
                 else
                     move_main(&state, &layout, log, key);
                 /* A mutating callback may have invalidated the snapshot. */

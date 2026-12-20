@@ -93,6 +93,7 @@ typedef struct {
     ScreenAnchor captured;
     ScreenAnchor anchor;
     bool separate_menu;
+    bool request_busy;
     void (*draw)(void *context, size_t row, ThemeColor color, const char *text, size_t bytes);
     void (*draw_choice)(void *context, size_t index, bool selected,
                         const char *label, const char *description);
@@ -105,7 +106,7 @@ bool screens_sync(Screens *ui, const ArgTuiSnapshot *snapshot);
 void screens_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view);
 size_t screens_top(const Screens *ui, const ScreenView *view, size_t height);
 bool screen_enter(int key);
-void screens_open(Screens *ui, int menu);
+void screens_open(Screens *ui, int menu, const ArgTuiSnapshot *snapshot);
 void screens_key(Screens *ui, const ArgTuiSnapshot *snapshot,
                  const ArgTuiController *controller, int key, size_t columns,
                  size_t height, bool separate_menu);
