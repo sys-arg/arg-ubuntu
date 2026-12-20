@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ARG Phase B local input</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; }
+  button { width: 100vw; height: 100vh; font: 24px sans-serif; background: #fff; }
+</style>
+<button id="action" type="button">ARG Phase B local input</button>
+<script>
+"use strict";
+const action = document.querySelector("#action");
+const identity = crypto.randomUUID();
+const workerSource = `
+  self.onmessage = () => {
+    let value = 42;
+    let batches = 0;
+    let last = performance.now();
+    for (;;) {
+      for (let i = 0; i < 65536; i++) {
+        value ^= value << 13;
+        value ^= value >>> 17;
+        value ^= value << 5;
+      }
+      batches++;
+      const now = performance.now();
+      if (now - last >= 100) {
+        postMessage({batches, value});
+        last = now;
+      }
+    }
+  };
+`;
+let workers = [];
+let progress = [];
+let pending = null;
+let previous = null;
+let lastProgress = -Infinity;
+let delay = 0;
+const workerUrl = URL.createObjectURL(new Blob([workerSource], {type: "text/javascript"}));
+const hitAction = () => document.elementFromPoint(innerWidth / 2, innerHeight / 2) === action;
+const visibility = () => ({document: identity, visible: !document.hidden, focus: document.hasFocus(),
+                          visibility_state: document.visibilityState, action_at_center: hitAction(),
+                          action_under_pointer: action.matches(":hover")});
+const post = (path, data) => fetch(path, {
+  method: "POST", headers: {"Content-Type": "application/json"},
+  body: JSON.stringify({...visibility(), ...data})
+});
+action.addEventListener("click", event => {
+  if (!event.isTrusted || event.target !== action || event.button !== 0 ||
+      event.detail <= 0 || pending === null) return;
+  const sample_id = pending;
+  pending = null;
+  const event_ms = event.timeStamp;
+  const handler_ms = performance.now();
+  const until = handler_ms + delay;
+  while (performance.now() < until) { /* Positive control only. */ }
+  action.textContent = "Local update " + sample_id;
+  requestAnimationFrame(() => {
+    void post("response", {sample_id, trusted: event.isTrusted, target: event.target.id,
+                          event_type: event.type, button: event.button, detail: event.detail,
+                          origin_ms: performance.timeOrigin, event_ms, handler_ms,
+                          frame_ms: performance.now()});
+  });
+});
+async function poll() {
+  try {
+    const state = await (await fetch("state", {cache: "no-store"})).json();
+    delay = state.delay;
+    if (progress.length !== state.workers) progress = Array(state.workers).fill(0);
+    if (state.active && workers.length === 0) {
+      workers = progress.map((_, i) => {
+        const worker = new Worker(workerUrl);
+        worker.onmessage = event => { progress[i] = event.data.batches; };
+        worker.postMessage(null);
+        return worker;
+      });
+    } else if (!state.active && workers.length) {
+      workers.forEach(worker => worker.terminate());
+      workers = [];
+    }
+    if (performance.now() - lastProgress >= 100) {
+      await post("progress", {progress});
+      lastProgress = performance.now();
+    }
+    if (state.slot !== previous) {
+      previous = state.slot;
+      pending = state.slot;
+      if (pending !== null) {
+        const hit = hitAction() && action.matches(":hover");
+        if (hit) await post("armed", {sample_id: pending, hit, arm_ms: performance.now()});
+      }
+    }
+  } finally {
+    setTimeout(poll, 25);
+  }
+}
+void poll();
+</script>
