@@ -94,7 +94,7 @@ Codex CLI 자체는 일반 터미널에서도 사용할 수 있습니다. ARG에
 3. **Weight → Weight to App**을 선택합니다. Agent 20% / App 80%와 적용값 100/400을 확인합니다. Custom에서는 좌·우로 비율을 바꾸고 **Apply**를 선택합니다.
 4. **Monitor → All Groups**에서 각 그룹이 `1 running / 1 monitored`로 집계되는지 확인합니다. 두 프로그램에 CPU 작업을 주고 `Baseline ready`가 뜨면 **Weight**에서 다른 가중치를 적용합니다. 다시 **All Groups**를 열면 적용 전후 약 10초 동안 두 그룹이 사용한 CPU 시간의 비율을 `Before`와 `After`로 볼 수 있습니다. 각 행에 실제 측정 시간과 가중치도 표시됩니다. 변경 시점을 걸친 표본은 제외하며, 프로그램이 바뀌거나 표본이 부족하면 이유가 표시됩니다. Chrome 클릭 지연과 Codex 처리량의 실측값은 아래 성능 평가에서 확인할 수 있습니다.
 5. **Stop**에서 Chrome 인스턴스를 선택하고 **Stop Instance**를 확정합니다. Chrome이 종료되고 Codex는 계속 실행됩니다. Chrome을 다시 실행한 뒤 브라우저 창을 닫아도 ARG가 종료를 감지합니다.
-6. Chrome을 한 번 더 실행한 뒤 **Exit → Stop All and Exit**를 선택합니다. 관리 프로그램이 있으면 **Cancel**이 먼저 선택됩니다. 모두 종료하려면 **Stop All and Exit**를 직접 선택하세요. 관리 프로그램이 0개일 때는 Enter로 바로 종료할 수 있습니다.
+6. Chrome을 한 번 더 실행한 뒤 **Exit**를 엽니다. 관리 프로그램이 있으면 **Cancel**이 먼저 선택됩니다. Enter 또는 Esc를 누르면 프로그램을 유지하고 메인 메뉴로 돌아갑니다. 모두 종료하려면 **Stop All and Exit**를 선택하세요. 관리 프로그램이 0개일 때는 **Stop All and Exit**가 기본값입니다.
 
 전체 종료 뒤 셸의 종료 코드는 0이었고 외부 시험 프로세스와 파일은 유지됐습니다. [UTM 관측 기록과 검증 범위](https://github.com/sys-arg/arg-ubuntu/blob/0fb2e6309560d6a62d232ee423c8a78b8ff2ee23/docs/acceptance-tests.md#2026-12-19-utm-제출-후보-실제-인수)
 

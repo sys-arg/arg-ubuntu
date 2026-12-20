@@ -456,7 +456,7 @@ static void test_weight_exit_help(void)
     screens_open(&ui, MENU_EXIT, &snapshot);
     press(&ui, &snapshot, &recorder, KEY_HOME);
     press(&ui, &snapshot, &recorder, '\n');
-    assert(recorder.request.kind == ARG_CTL_EXIT && recorder.request.data.exit == ARG_EXIT_KEEP_PROGRAMS);
+    assert(recorder.request.kind == ARG_CTL_EXIT && recorder.request.data.exit == ARG_EXIT_STOP_ALL);
 }
 
 static void test_setup_drops_enter_when_selected_action_changes(void)
