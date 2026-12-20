@@ -94,7 +94,7 @@ Ubuntu 24.04 ARM64 컨테이너의 일반 사용자, GCC 13에서 C11·`-Wall -W
 - Lifecycle 단위·Process/Lifecycle 결합·State의 ASan·UBSan·누수 검사를 수행했다. 1차 수정의 Lifecycle·State·Cgroup 분석에 더해 재리뷰 수정에서는 Lifecycle·State·Process·Session의 GCC `-fanalyzer -Werror`를 통과했다.
 - PR #50 병합 기반에 이번 실행 소유자 증거 필드를 추가한 Process Manager 어댑터를 결합 검증했다. 이 검사는 실제 GUI 통합 인수 성공을 의미하지 않는다.
 
-실제 VM용 선택 검증 도구는 [verify_lifecycle.c](../tests/verify_lifecycle.c)다. GUI 자연 종료에는 자기 부모 검증기가 실행한 Chrome PID/start time·UID·프로필·창 소유자를 다시 확인하고 `WM_DELETE_WINDOW`를 보내는 테스트 전용 보조 코드를 실행 파일에 포함한다. 제품 코드에서 해당 동작을 사용하지 않는다.
+실제 VM용 선택 검증 도구는 [verify_lifecycle.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/verify_lifecycle.c)다. GUI 자연 종료에는 자기 부모 검증기가 실행한 Chrome PID/start time·UID·프로필·창 소유자를 다시 확인하고 `WM_DELETE_WINDOW`를 보내는 테스트 전용 보조 코드를 실행 파일에 포함한다. 제품 코드에서 해당 동작을 사용하지 않는다.
 
 컨테이너의 저장소 루트에서 다음 명령을 실행했다. 실제 User Manager·GUI 실측과 구분한다.
 
@@ -110,11 +110,11 @@ make -f tests/Makefile test CFLAGS='-std=c11 -Wall -Wextra -Werror'
 
 2026-12-06 KST에 `d7ffe0a` 대상 Request Changes의 P2 4건과 P3 3건을 수정했다. 공개 조회/제어 함수는 유지하며, source의 종료 증거와 실패 진단 필드 및 수락 뒤 스냅샷 실패 계약을 보완했다.
 
-- [test_lifecycle_manager.c](../tests/test_lifecycle_manager.c): active Unit에서 tracker의 Exited 집계 제외 방지, pidfd 확보 거부와 살아 있는 메인·잘못된 tracker 상태, 늦은 명시적 종료 증거와 미실행 증거, 실행 실패 진단 보존을 확인했다.
+- [test_lifecycle_manager.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_lifecycle_manager.c): active Unit에서 tracker의 Exited 집계 제외 방지, pidfd 확보 거부와 살아 있는 메인·잘못된 tracker 상태, 늦은 명시적 종료 증거와 미실행 증거, 실행 실패 진단 보존을 확인했다.
 - 같은 테스트에서 Unit 교체와 샘플 거부 이후 11초 경과 시 pending 해제·마지막 오류 보존·새 Stop All 요청을 확인했다. Stop 전송 직후 및 종료 상태 갱신 시 `calloc()` 실패를 주입해 요청 수락·완료 추적과 스냅샷 Unavailable이 분리되는지 확인했다.
-- [test_lifecycle_process.c](../tests/test_lifecycle_process.c): dev의 실제 Process Manager·Session Manager와 어댑터를 연결했다. 실제 fork/exec·procfs·pidfd·지정된 `waitpid`를 사용하고 cgroup/Unit만 fixture로 제어한다. 이탈한 메인 생존 중 원래 scope 소멸, 재편입 없는 자연 종료, Lifecycle의 첫 관찰 전에 끝난 메인의 명시적 종료 증거, 실제 exec 실패, 재편입 뒤 선택 Stop과 정상 Agent 유지·Monitor scope 1개를 확인했다.
+- [test_lifecycle_process.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_lifecycle_process.c): dev의 실제 Process Manager·Session Manager와 어댑터를 연결했다. 실제 fork/exec·procfs·pidfd·지정된 `waitpid`를 사용하고 cgroup/Unit만 fixture로 제어한다. 이탈한 메인 생존 중 원래 scope 소멸, 재편입 없는 자연 종료, Lifecycle의 첫 관찰 전에 끝난 메인의 명시적 종료 증거, 실제 exec 실패, 재편입 뒤 선택 Stop과 정상 Agent 유지·Monitor scope 1개를 확인했다.
 - 선택 Stop 뒤 두 Manager의 메인 FD와 Lifecycle 프로필 FD가 해제돼 FD가 4개 감소함을 확인했다. 종료 기록과 다른 실행은 유지되며 테스트 종료 뒤 잔여 FD·자식이 없다. 재사용한 #17 fixture의 잘못된 소속은 App에만 적용해 정상 Agent 관찰과 분리했다.
-- [verify_lifecycle.c](../tests/verify_lifecycle.c)는 개별 재편입 실패를 해당 PID·단계·errno로 기록하고 다른 인스턴스의 관측을 계속한다. 전체 Process Manager poll 실패와 개별 복구 실패를 구분한다.
+- [verify_lifecycle.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/verify_lifecycle.c)는 개별 재편입 실패를 해당 PID·단계·errno로 기록하고 다른 인스턴스의 관측을 계속한다. 전체 Process Manager poll 실패와 개별 복구 실패를 구분한다.
 
 Lifecycle 단위 및 Process/Lifecycle 결합 회귀의 ASan·UBSan·LeakSanitizer, Lifecycle·State·병합된 Cgroup Manager의 GCC `-fanalyzer -Werror`를 통과했다. 실제 GUI·라이브 systemd/cgroup 이동·종료 실측과 Controller–TUI 인수는 이 리뷰 수정본으로 재실행하지 않았다. 아래 VM 기록은 수정 전 고정 버전의 결과다.
 
@@ -122,9 +122,9 @@ Lifecycle 단위 및 Process/Lifecycle 결합 회귀의 ASan·UBSan·LeakSanitiz
 
 2026-12-06 KST, `eeb80c1` 재리뷰의 P2 3건을 수정했다. 앞 절의 FD 4개 감소는 1차 수정 시점이며, 이번에는 직접 자식 pidfd도 종료 시 닫아 선택 Stop 후 5개 감소를 확인했다. 전체 종료 뒤 잔여 FD·자식이 없고 다른 Agent는 계속 Running이다.
 
-- [test_lifecycle_process.c](../tests/test_lifecycle_process.c): 첫 Process poll 전에 payload가 0으로 종료하거나 exec된 runner가 payload 없이 42로 끝난 경우를 재현했다. `main_pid=0`에서도 실행 소유자의 동기 종료 증거와 나머지 종료 조건을 결합해 정리·Stop All·Manager 파괴가 완료된다. 반대로 미관측 Chrome이 전용 프로필을 사용 중인 fixture는 Unknown·프로필 보존·파괴 BUSY를 유지하고 실제 종료 후에만 완료된다.
-- [test_state_manager.c](../tests/test_state_manager.c): pin한 launch 전체를 이동하고 원래 경로에 새 launch/profile을 만들었다. 미사용 조회·cleanup 모두 ESTALE로 거절하며 양쪽 파일이 보존된다. 바인딩 복구 후 정리가 성공한다.
-- [test_lifecycle_manager.c](../tests/test_lifecycle_manager.c): 9,999ms pending, 10,000ms timeout, 11,000ms 이후 지속 Unit·샘플 오류 및 추가 tracker·PID 오류에서 `info.stop`의 STOP/ETIMEDOUT과 원인 오류가 유지된다. 늦은 자연 종료도 실패 이력을 지우지 않으며 새 시도 대상만 초기화된다. 정상 Stop 완료의 ARG_OK도 확인했다.
+- [test_lifecycle_process.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_lifecycle_process.c): 첫 Process poll 전에 payload가 0으로 종료하거나 exec된 runner가 payload 없이 42로 끝난 경우를 재현했다. `main_pid=0`에서도 실행 소유자의 동기 종료 증거와 나머지 종료 조건을 결합해 정리·Stop All·Manager 파괴가 완료된다. 반대로 미관측 Chrome이 전용 프로필을 사용 중인 fixture는 Unknown·프로필 보존·파괴 BUSY를 유지하고 실제 종료 후에만 완료된다.
+- [test_state_manager.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_state_manager.c): pin한 launch 전체를 이동하고 원래 경로에 새 launch/profile을 만들었다. 미사용 조회·cleanup 모두 ESTALE로 거절하며 양쪽 파일이 보존된다. 바인딩 복구 후 정리가 성공한다.
+- [test_lifecycle_manager.c](https://github.com/sys-arg/arg-ubuntu/blob/cb4d3b5cac1edb976bb855b390bd2ee177af6de4/tests/test_lifecycle_manager.c): 9,999ms pending, 10,000ms timeout, 11,000ms 이후 지속 Unit·샘플 오류 및 추가 tracker·PID 오류에서 `info.stop`의 STOP/ETIMEDOUT과 원인 오류가 유지된다. 늦은 자연 종료도 실패 이력을 지우지 않으며 새 시도 대상만 초기화된다. 정상 Stop 완료의 ARG_OK도 확인했다.
 
 제품 클린 빌드·C 전체 17개·PTY 24개·CLI·검증 도구 3개 빌드, sanitizer 3개와 위 정적 분석을 통과했다. 실제 프로세스·pidfd·fork/exec·waitpid는 Linux 기능을 사용하며 Unit/cgroup 제어는 fixture다. 재리뷰어가 보고한 실제 WSLg 주요 시나리오 통과는 `eeb80c1` 대상의 독립 검증이며, 이번 세 수정의 라이브 실측으로 표시하지 않는다. 이번 수정본의 GUI·라이브 systemd/cgroup 및 Controller–TUI 인수는 미재실행이다. 실행 명령은 [PR 변경 기록](PR53.md#재리뷰-p2-3건-수정과-검증)에 남겼다.
 
