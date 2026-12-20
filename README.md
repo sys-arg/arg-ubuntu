@@ -2,10 +2,18 @@
 
 경북대학교 ELEC462 시스템 프로그래밍 15팀 프로젝트입니다. ARG는 C11로 작성한 Ubuntu 터미널 프로그램입니다. AI 코딩 에이전트와 데스크톱 앱을 함께 실행할 때 두 그룹의 CPU 우선순위를 조절합니다. 예를 들어 Codex가 컴파일을 수행하는 동안 Chrome의 응답을 우선하고, 두 그룹의 사용량을 한 화면에서 확인할 수 있습니다.
 
-- **Run** — 설치된 프로그램을 찾아 Codex CLI를 독립 xterm에서, Google Chrome을 전용 프로필로 실행합니다.
-- **Weight** — Balanced, App 우선, Agent 우선 또는 Custom을 선택하고 커널에 적용된 값을 확인합니다.
-- **Monitor** — 그룹별 실행 수, 측정 중인 scope 수, CPU 사용량과 메모리를 표시합니다.
-- **Stop / Exit** — 선택한 관리 인스턴스를 종료하거나, 관리 프로그램 종료와 정리 확인 후 ARG를 닫습니다.
+## 핵심 기능
+
+사용자가 수행할 일과 확인할 결과를 기준으로 **핵심 기능 6개**를 구분했습니다. Codex와 Chrome은 같은 실행 기능에, 프리셋과 Custom은 같은 가중치 설정 기능에 포함했습니다.
+
+| 기능 | 어디에서 | 확인할 수 있는 결과 |
+| --- | --- | --- |
+| 1. 설치·실행 환경 진단 | Run → Agent 또는 App 목록 | 프로그램을 실행하기 전에 설치 경로와 준비 상태를 확인합니다. GUI 연결이 없으면 원인을 표시하고, 미설치 Codex·Chrome을 선택하면 공식 설치 방법을 안내합니다. [설치 탐색](src/application_registry.c) |
+| 2. 관리 프로그램 실행 | Run → Agent → Codex CLI 또는 App → Google Chrome | Codex는 독립 xterm, Chrome은 전용 프로필을 사용하는 창으로 열립니다. ARG는 실행한 프로그램을 해당 그룹의 systemd scope에서 추적합니다. |
+| 3. CPU 우선순위 설정 | Weight | Balanced, App 우선, Agent 우선 또는 Custom을 적용합니다. App 우선에서는 커널에 적용된 Agent/App 가중치 100/400을 확인할 수 있습니다. |
+| 4. 실시간 자원 모니터링 | Monitor → All Groups 또는 개별 그룹 | 실행 수와 측정 중인 scope 수, CPU 사용률, 메모리를 확인합니다. 두 프로그램을 실행하면 각 그룹에 `1 running / 1 monitored`가 표시됩니다. |
+| 5. 인스턴스 선택 종료 | Stop → 대상 선택 → Stop Instance | 선택한 실행 인스턴스만 종료합니다. Chrome을 선택하면 Chrome 창은 닫히고 Codex와 ARG는 계속 사용할 수 있습니다. |
+| 6. 세션 전체 정리 및 종료 | Exit → Stop All and Exit | 관리 중인 프로그램 전체의 종료와 정리를 확인한 뒤 ARG가 터미널을 복원하고 셸로 돌아갑니다. 정리가 일부만 끝나면 화면에 남은 상태를 표시해 재시도할 수 있습니다. [생명주기와 종료](docs/lifecycle-management.md) |
 
 ## 지원 환경
 
@@ -85,9 +93,28 @@ App applied: 400
 | Controller lock 보유 메시지 | 같은 사용자 계정에서 먼저 실행한 ARG를 사용하거나 그 창에서 정상 종료한 뒤 다시 실행합니다. |
 | `Request: Busy` | 이번 입력은 접수되지 않았습니다. `Last accepted`는 이전에 접수된 작업의 상태입니다. 잠시 기다린 뒤 원하는 동작을 다시 선택하세요. |
 
-## 구조와 검증
+## 코드 규모와 시스템 프로그래밍 구현
 
-ncursesw 화면은 [Controller](src/controller.c)에 사용자 요청을 전달하고 상태를 표시합니다. Controller는 [설치 탐색](src/application_registry.c) 결과로 프로그램을 실행하고, systemd User Manager의 관리 scope에서 프로세스와 자원을 관찰합니다. 그룹의 `cpu.weight`는 CPU 경합 시 상대 우선순위를 정합니다. Monitor의 CPU Usage에서 100%는 논리 CPU 하나에 해당하고, Observed CPU Share는 관측 구간의 두 그룹 사용량 비율입니다. [CPUWeight 정책](docs/cpu-policy.md) · [생명주기와 종료](docs/lifecycle-management.md) · [Controller 통합](docs/PR54.md)
+**C 코드 11,681줄**입니다. 제출 태그 `v1.0.0`의 소스 아카이브 루트에서 `cloc --include-lang=C .`를 실행했습니다. cloc 1.98 기준 C 파일 27개의 `code` 열이며, 빈 줄 766개와 주석 194줄은 별도 집계됩니다.
+
+### 주요 시스템 콜
+
+제품 C 소스에서 용도를 확인한 주요 호출은 아래 **18종**입니다. 제품 C 코드에서 사용하는 POSIX/Linux 인터페이스 이름을 기준으로 중복을 제거했습니다. `pidfd_open`과 `close_range`는 `syscall(SYS_…)`로 호출합니다.
+
+| 용도 | 호출 | 제품에서 하는 일 |
+| --- | --- | --- |
+| 프로세스 생명주기 | `fork`, `setsid`, `execve`, `waitpid` | 자식을 생성해 세션을 분리하고 실행 파일을 시작합니다. 부모는 직접 생성한 자식의 종료 상태를 회수합니다. [프로세스 관리](src/process_manager.c) |
+| 실행 전 통신과 I/O | `socketpair`, `pipe2`, `read`, `write`, `dup2` | 부모의 실행 허가를 자식에게 전달하고, 자식의 실행 준비 오류를 파이프로 보고하며 표준 입출력을 재지정합니다. [실행 준비](src/process_manager.c) |
+| 프로세스 추적과 FD 정리 | `pidfd_open`, `poll`, `close_range` | PID에 대응하는 파일 디스크립터로 종료를 감지하고, 자식이 상속한 불필요한 디스크립터를 실행 전에 닫습니다. [프로세스 추적](src/process_manager.c) |
+| 상태 저장과 중복 실행 방지 | `openat`, `fstatat`, `fsync`, `renameat`, `unlinkat`, `flock` | 디렉터리를 기준으로 상태 파일을 열고 검사합니다. 임시 파일을 동기화한 뒤 원자적으로 교체하고, 실패하면 임시 파일을 정리합니다. 잠금은 같은 사용자 계정에서 Controller가 중복 실행되는 것을 막습니다. [상태 파일 I/O](src/state_io.c) |
+
+### 고급 시스템 기법
+
+- **스레드와 동기화** — ncursesw 메인 스레드가 입력과 화면 갱신을 맡고, POSIX 작업 스레드가 백엔드 요청을 처리합니다. 뮤텍스로 공유 상태를 보호하고 조건변수로 작업 스레드를 깨웁니다. [Controller](src/controller.c) · [TUI](src/tui.c) · [Controller 통합 기록](docs/PR54.md)
+- **Unix 도메인 소켓 IPC와 프로세스 식별** — 부모는 자식의 UID와 시작 시각을 확인하고 pidfd를 확보한 뒤 소켓으로 실행 허가를 보냅니다. 자식은 허가를 받은 뒤 `execve`를 호출합니다. [프로세스 실행](src/process_manager.c)
+- **systemd 사용자 D-Bus와 cgroup v2** — systemd 사용자 D-Bus로 두 그룹의 slice에 CPUWeight를 설정합니다. 각 프로그램은 해당 그룹 아래의 scope에서 실행되며, ARG는 커널의 `cpu.weight`를 다시 읽어 실제 적용값을 확인합니다. Monitor는 scope의 `cpu.stat`과 `memory.current`를 읽습니다. CPU Usage 100%는 논리 CPU 하나에 해당하며, Observed CPU Share는 관측 구간에 두 그룹이 실제 사용한 CPU 시간의 비율입니다. [cgroup 관리](src/cgroup_manager.c) · [측정값 수집](src/metrics.c) · [CPUWeight 정책](docs/cpu-policy.md)
+
+## 빌드·실행 검증
 
 Ubuntu 24.04 ARM64의 새 환경에서 빌드 의존성을 설치하고 Codex CLI 0.179.0과 Google Chrome 159.0.8154.112의 설치 및 버전 출력을 확인했습니다. UTM X11에서는 기존 설치본으로 Codex 로그인 화면과 Chrome 창을 열고, 네 가지 CPU 정책, 두 그룹의 Monitor 집계, Chrome 선택 종료·재실행·자연 종료를 확인했습니다. 두 창이 열린 상태에서 전체 종료 후 셸의 종료 코드는 0이었고 터미널 속성과 Controller 잠금이 복구됐습니다. GUI 환경 변수를 제거한 실행에서는 두 프로그램의 설치 경로와 데스크톱 터미널 안내가 표시됐습니다. Codex 계정 인증과 온라인 응답은 검수 범위 밖입니다.
 
