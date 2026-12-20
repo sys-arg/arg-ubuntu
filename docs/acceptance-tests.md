@@ -453,3 +453,32 @@ VM에 보관한 주요 파일은 `environment.txt`, `baseline.txt`, `balanced.tx
 | 범위 밖 기능 | DEFERRED | 자동 설치, Keep Programs, 추가 프로그램·GUI 백엔드, 본 성능 실험·릴리즈는 #62 범위 밖 |
 
 이번 인수로 최신 후보의 핵심 정상 경로와 종료·외부 보호의 실제 증거를 추가했다. 위 NOT TESTED 항목 및 과거 후보의 실패 기록은 그대로 남긴다. 제출 README의 지원 범위·제약은 [#63](https://github.com/sys-arg/arg-ubuntu/issues/63), main·Release는 [#64](https://github.com/sys-arg/arg-ubuntu/issues/64)에서 이 결과를 참조한다.
+
+## 2026-12-20 UTM 전체 종료 재검증
+
+제품은 제출 README와 수동 설치 안내를 포함한 dev `e70dde461ff06b97c5b2004375aff243e84a5f3a`다. UTM Ubuntu 24.04.4 ARM64, Xorg/Openbox, 일반 사용자 UID 1000에서 동일 SHA의 새 작업 트리로 `make -s -j4`를 실행했다. 이 SHA의 클린 빌드와 개발 회귀는 [PR #66](https://github.com/sys-arg/arg-ubuntu/pull/66)에 기록했다.
+
+### 시간 초과 관측과 복구
+
+앞선 동일 후보의 성능 예비 시행 `pc`에서 첫 전체 종료는 두 프로그램 중 하나만 정리됐다고 보고했다. Chrome이 `Unknown`인 동안 `Lifecycle Stop (result 5, errno 110)`이 게시됐고, 이후 해당 인스턴스가 `Exited`로 바뀌는 것을 확인했다. Exit 화면에서 `Stop All and Exit`를 다시 선택한 뒤 기록된 프로세스와 관리 scope 및 Controller가 사라진 것을 확인했다. 해당 첫 요청은 실패로 기록한다. 시간 초과의 원인과 과거 프로필 정리 실패와의 관계는 미확정이며 [Issue #57](https://github.com/sys-arg/arg-ubuntu/issues/57)에서 추적한다.
+
+### 재검증 절차와 결과
+
+각 시행에서 실제 TUI의 Run으로 Codex와 Chrome을 실행했다. 두 관리 인스턴스를 확인하고, 논리 CPU 2와 4의 로컬 GCC·Chrome 작업을 5초 워밍업 후 30초 동안 실행했다. 이어 TUI의 `Exit → Stop All and Exit`를 선택했다. 시험 디렉터리와 Chrome 프로필을 분리했고, 앞 시행의 정리를 확인한 뒤 다음 시행으로 넘어갔다.
+
+| 시행 | 적용 정책 (Agent/App) | Chrome 지연 주입 | 유효 클릭 | 첫 전체 종료 요청 |
+| --- | --- | ---: | ---: | --- |
+| stop1 | Balanced (100/100) | 150 ms | 37/37 | 종료 및 정리 확인 |
+| stop2 | Balanced (100/100) | 0 ms | 37/37 | 종료 및 정리 확인 |
+| stop3 | App 우선 (100/400) | 0 ms | 37/37 | 종료 및 정리 확인 |
+
+각 시행의 요청 직전 TUI에는 `Active Programs: 2`가 표시됐다. 세 시행 모두 첫 요청 후 제품이 종료됐고 [Phase B 수집기](https://github.com/sys-arg/arg-ubuntu/pull/56)의 `finalize`가 `cleanup.ok=true`를 기록했다. 수집기는 시작 시 기록한 PID·start time의 소멸, 관리 scope 부재, 전용 프로필 정리 및 빈 ARG slice를 확인한다. 최종 점검에서 ARG·Chrome·Codex 실행 프로세스와 개별 관리 scope가 남지 않았고, `/run/user/1000/arg` 아래 실행별 프로필 디렉터리는 없었다. `flock -n /run/user/1000/arg/controller.lock true`로 잠금을 다시 획득했다.
+
+제품 종료 후 같은 작업 트리에서 다음 Registry 테스트를 빌드하고 실행했다. 두 명령이 통과했고 `Application Registry tests passed`가 출력됐다.
+
+```bash
+make -s -f tests/Makefile tests/.build/test_application_registry
+tests/.build/test_application_registry
+```
+
+재검증한 종료 경로는 세 번 모두 통과했다. 앞서 관측한 시간 초과의 원인은 #57에 남긴다. 강제 예외 재현과 Monitor의 정밀 동시 샘플 대조는 이 시험 범위에 포함되지 않았다. 원본은 VM의 `/tmp/arg-final-runs` 아래 `pc`, `stop1`, `stop2`, `stop3`에 보관했다. 시행별 `stop-1.txt`, `tty.log`, `trial.json`, `cleanup.json`으로 실행·종료 증거를 대조할 수 있다.
