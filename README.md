@@ -4,7 +4,11 @@
 
 경북대학교 ELEC462 시스템 프로그래밍 · 15팀 · C11 · 제품 C 코드 11,681줄 · [제출 버전 v1.0.0](https://github.com/sys-arg/arg-ubuntu/releases/tag/v1.0.0)
 
-Codex가 컴파일을 수행하는 동안 Chrome에도 CPU 시간이 필요합니다. ARG에서 **Weight to App**을 선택하면 두 프로그램이 CPU를 놓고 경쟁할 때 Chrome 쪽에 더 큰 가중치를 줄 수 있습니다. **Monitor**에서 두 그룹의 CPU 사용률과 메모리 사용량을 확인하세요.
+## 프로젝트 개요
+
+> **Linux의 계층형 cgroup과 상대적 CPU 가중치 제어를 활용하면, 로컬 AI 코딩 에이전트의 작업 처리 성능을 유지하면서 일반 사용자 애플리케이션의 응답성을 효과적으로 보호할 수 있는가?**
+
+ARG는 Codex CLI와 Chrome을 cgroup v2의 Agent 그룹과 App 그룹으로 나누어 관리합니다. 두 프로그램이 CPU를 놓고 경쟁할 때 **Weight to App**을 선택하면 Chrome 쪽에 더 큰 가중치를 줄 수 있습니다. 두 그룹의 가중치를 바꿔 가며 같은 30초 동안 Chrome의 클릭 지연과 Codex가 완료한 GCC 컴파일 수를 함께 측정했습니다.
 
 [핵심 기능](#핵심-기능) · [빌드 및 실행](#빌드-및-실행) · [시연 순서](#사용-방법) · [프로젝트 구조](#프로젝트-구조) · [시스템 프로그래밍 구현](#코드-규모와-시스템-프로그래밍-구현) · [성능 평가](#성능-평가) · [팀원](#팀원)
 
@@ -158,6 +162,8 @@ flowchart LR
 
 ## 성능 평가
 
+**이번 CPU 경합 실험에서 App 우선 정책은 Chrome의 응답성과 Codex의 처리량을 동시에 유지하지 못했습니다.** Balanced에서 App 우선으로 바꾸자 Chrome의 평균 클릭 지연은 3.35 ms에서 2.90 ms로 줄었지만, 느린 클릭을 나타내는 95백분위 지연(P95)은 10.40 ms에서 12.97 ms로 늘었습니다. 같은 30초 동안 Codex가 완료한 GCC 컴파일은 시행 평균 81.67개에서 27.00개로 약 67% 줄었습니다.
+
 UTM Ubuntu ARM64에서 제품 커밋 `e70dde4`로 측정했습니다. 논리 CPU 두 개에서 Codex의 로컬 GCC 작업과 Chrome의 Web Worker에 부하를 주고, 5초 예열 후 시행당 30초 동안 클릭 37건을 수집했습니다. Chrome 지연은 클릭 핸들러 진입부터 다음 프레임 콜백까지입니다. 표는 유효 시행의 평균이며 P95 열은 시행별 P95의 평균입니다. [측정 절차 및 지표](https://github.com/sys-arg/arg-ubuntu/blob/fe18f26106d1f67d64845056b161c7da7a4db68b/docs/benchmark.md#phase-b-실제-제품-수집기)
 
 | 정책 (Agent/App 가중치) | 유효 시행 | App CPU 비중 | Chrome 평균 / P95 | GCC 완료 / 30초 |
@@ -166,7 +172,7 @@ UTM Ubuntu ARM64에서 제품 커밋 `e70dde4`로 측정했습니다. 논리 CPU
 | App 우선 (100/400) | 3 | 79.72% | 2.90 / 12.97 ms | 27.00 |
 | Agent 우선 (400/100) | 2 | 23.93% | 8.37 / 19.85 ms | 141.50 |
 
-App 우선에서는 Balanced보다 App CPU 비중이 28.98%p 높았고 GCC 완료 수는 줄었습니다. Chrome 평균 지연은 0.45 ms 낮았지만 P95는 2.57 ms 높았습니다. 150 ms 지연 주입 대조는 재시행에서 클릭 37/37건, 평균 155.09 ms, P95 159.70 ms였습니다. ARG 미적용 기준선은 자동 정리 검증에 실패해 정책 비교에서 제외했습니다. Agent 우선 추가 시행, 제품 유휴 측정과 독립 검토는 남아 있습니다. [성능 평가 이슈](https://github.com/sys-arg/arg-ubuntu/issues/24)
+App 우선에서는 Balanced보다 App CPU 비중이 28.98%p 높아졌습니다. 150 ms 지연 주입 대조는 재시행에서 클릭 37/37건, 평균 155.09 ms, P95 159.70 ms였습니다. ARG 미적용 기준선은 자동 정리 검증에 실패해 정책 비교에서 제외했습니다. Agent 우선 추가 시행, 제품 유휴 측정과 독립 검토는 남아 있습니다. [성능 평가 이슈](https://github.com/sys-arg/arg-ubuntu/issues/24)
 
 커널의 CPUWeight 동작을 먼저 확인한 Phase A의 그래프 8종도 볼 수 있습니다. 위 표는 실제 ARG에서 Codex와 Chrome을 실행한 Phase B 결과입니다. [Phase A 그래프 모음](https://github.com/sys-arg/arg-ubuntu/issues/24#issuecomment-7438422085)
 
@@ -200,10 +206,10 @@ make -f tests/Makefile test
 
 ## 팀원
 
-| 팀원 | 담당 |
-| --- | --- |
-| [봉기 · bbong8](https://github.com/bbong8) | cgroup·CPUWeight, 프로그램 실행·생명주기, 제출 통합 |
-| [peter101802](https://github.com/peter101802) | 설치 탐색, 상태 저장, 성능 평가 |
-| [남준우 · NamJoonwoo](https://github.com/NamJoonwoo) | TUI·Monitor·Controller 통합, 제품 인수 |
+| [<img src="https://avatars.githubusercontent.com/u/279979395?s=160" width="88" alt=""><br>**김태욱**](https://github.com/peter101802) | [<img src="https://avatars.githubusercontent.com/u/131629563?s=160" width="88" alt=""><br>**홍봉기**](https://github.com/bbong8) | [<img src="https://avatars.githubusercontent.com/u/249083149?s=160" width="88" alt=""><br>**남준우**](https://github.com/NamJoonwoo) |
+| :---: | :---: | :---: |
+| [@peter101802](https://github.com/peter101802) | [@bbong8](https://github.com/bbong8) | [@NamJoonwoo](https://github.com/NamJoonwoo) |
+| 학번 2023017869 | 학번 2023017368 | 학번 2025005458 |
+| 설치 탐색 · 상태 저장<br>성능 평가 | cgroup · CPUWeight<br>프로그램 실행·생명주기 · 제출 통합 | TUI · Monitor · Controller 통합<br>제품 인수 |
 
 [라이선스](LICENSE)
