@@ -10,17 +10,11 @@ Codex가 컴파일을 수행하는 동안 Chrome에도 CPU 시간이 필요합�
 
 ## 실행 화면 미리보기
 
-UTM의 Ubuntu 데스크톱에서 Codex와 Chrome을 하나씩 실행하고 **Weight → Weight to App**을 선택했을 때의 화면 일부입니다.
+UTM의 Ubuntu에서 ARG로 Codex CLI와 Chrome을 실행한 뒤 **Monitor → All Groups**를 연 화면입니다.
 
-```text
-Weight to App (Applied) | Active Programs: 2
-Agent 20% / App 80%
-Weight request: Succeeded
-Agent applied: 100
-App applied: 400
-```
+![ARG의 실시간 모니터. Agent와 App에 각각 실행 1개와 측정 중인 scope 1개가 표시되고, 그룹별 CPU 사용률과 메모리 사용량이 보입니다.](https://raw.githubusercontent.com/sys-arg/arg-ubuntu/363ad2824904eb79169b65d29461372e472dee90/docs/images/arg-monitor.png)
 
-위의 20%와 80%는 커널에 적용된 가중치 100 대 400을 비율로 표시한 값입니다. 같은 조건에서 실제로 어느 그룹이 CPU를 얼마나 썼는지는 **Monitor → All Groups**의 **Observed CPU Share**에서 확인합니다.
+이 세션의 **Configured Weight Ratio**는 Agent 77%, App 23%입니다. **Observed CPU Share**는 각 그룹이 최근 측정 구간에 실제로 사용한 CPU 시간의 비율입니다.
 
 ## 핵심 기능
 
