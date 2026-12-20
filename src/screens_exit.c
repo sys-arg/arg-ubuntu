@@ -70,14 +70,14 @@ void screens_exit_action(Screens *ui, const ArgTuiSnapshot *snapshot,
                          const ArgTuiController *ctl, bool back)
 {
     size_t choice = ui->nav[SCREEN_EXIT].choice;
-    if (ui->page == SCREEN_EXIT_WAIT || back || choice == 2) {
+    if (ui->page == SCREEN_EXIT_WAIT || back || choice == EXIT_CHOICE_CANCEL) {
         screen_open(ui, SCREEN_MAIN);
     } else if (exit_waiting(ui, &snapshot->exit)) {
         ui->input_result = ARG_BUSY;
     } else {
         ArgControllerRequest request = {
             .kind = ARG_CTL_EXIT,
-            .data.exit = choice == 0 ? ARG_EXIT_KEEP_PROGRAMS : ARG_EXIT_STOP_ALL,
+            .data.exit = choice == EXIT_CHOICE_KEEP ? ARG_EXIT_KEEP_PROGRAMS : ARG_EXIT_STOP_ALL,
         };
         if (screen_submit(ui, ctl, request, &ui->exit_id))
             ui->exit_mode = request.data.exit;

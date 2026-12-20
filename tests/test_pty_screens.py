@@ -243,16 +243,18 @@ class ScreensPtyTest(unittest.TestCase):
         self.press(ESC, "SELECT A GROUP", "> Agent")
         self.press(DOWN + ENTER, "SELECT AN APPLICATION", "> Google Chrome",
                    "Run request: Accepted, awaiting status")
-        self.press(ENTER, "Request: Busy")
+        self.press(ENTER, "Request: Busy. Request not accepted. Try again shortly.")
         self.assertEqual(self.requests, expected)
 
         self.publish(b"p", "Run request: Pending", "Automatic Run: Waiting for Ready")
-        self.press(ENTER, "Request: Busy", "Run request: Pending")
+        self.press(ENTER, "Request: Busy", "Last accepted - Run request: Pending")
         self.assertEqual(self.requests, expected)
 
-        self.publish(b"v", "Run request: Succeeded", "Automatic Run: Succeeded")
+        self.publish(b"v", "Last accepted - Run request: Succeeded", "Automatic Run: Succeeded")
         self.assertEqual(self.requests, expected)
-        self.press(ENTER, "Run request: Succeeded")
+        retry = self.press(ENTER, "Run request: Succeeded")
+        self.assertNotIn("Request: Busy", retry)
+        self.assertNotIn("Last accepted", retry)
         self.assertEqual(self.requests, [*expected, "run chrome"])
         self.expect_exit()
 
@@ -489,8 +491,8 @@ class ScreensPtyTest(unittest.TestCase):
         self.assertEqual(self.resize(20, 6, "Install Codex CLI"), scrolled)
         self.resize(80, 24, "Return to help topics", "xterm", "and X11.")
         self.press(ESC, "> Installation", "Keyboard and Display")
-        self.press(ESC + END + ENTER, "EXIT ARG", "Keep Programs", "Stop All and Exit", "Cancel")
-        self.press(END + ENTER, "SELECT A FEATURE")
+        self.press(ESC + END + ENTER, "EXIT ARG", "Keep Programs", "Stop All and Exit", "> Cancel")
+        self.press(ENTER, "SELECT A FEATURE")
         self.assertEqual(self.requests, [])
         self.press(ENTER + HOME + DOWN + ENTER, "Exit request: Pending")
         partial = self.publish(b"e", "Exit request: Partially complete", "One scope is still running",
@@ -506,14 +508,14 @@ class ScreensPtyTest(unittest.TestCase):
 
     def test_keep_programs_waits_for_controller(self):
         self.start()
-        self.press(END + ENTER + ENTER, "Exit request: Pending")
+        self.press(END + ENTER + HOME + ENTER, "Exit request: Pending")
         self.assertIsNone(self.process.poll())
         self.assertEqual(self.requests, ["exit 1"])
         self.expect_exit()
 
     def test_return_to_main_while_stop_all_continues(self):
         self.start()
-        pending = self.press(END + ENTER + DOWN + ENTER, "Exit request: Pending",
+        pending = self.press(END + ENTER + UP + ENTER, "Exit request: Pending",
                              "> Return to Main",
                              "Stop All continues if you return to Main.")
         self.assertNotIn("Cancel", pending)
