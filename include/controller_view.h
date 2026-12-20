@@ -414,6 +414,7 @@ typedef struct {
     ArgPolicyWeightView weight;
     ArgGroupMetrics agent_metrics;
     ArgGroupMetrics app_metrics;
+    ArgWeightComparison comparison;
     const ArgInstanceView *instances;
     size_t instance_count;
     ArgRequestStatus run_request;

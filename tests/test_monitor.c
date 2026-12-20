@@ -229,6 +229,114 @@ static void test_failed_managed_scope(void)
     arg_monitor_destroy(monitor);
 }
 
+static void compare_sample(ArgMonitor *monitor, ArgScopeSnapshot snapshot, unsigned second,
+                           unsigned agent_usage, unsigned app_usage)
+{
+    char stat[64];
+    snprintf(stat, sizeof stat, "usage_usec %u\n", agent_usage);
+    write_stat("/agent.scope", "/cpu.stat", stat);
+    snprintf(stat, sizeof stat, "usage_usec %u\n", app_usage);
+    write_stat("/app.scope", "/cpu.stat", stat);
+    sample(monitor, snapshot, (uint64_t)second * 1000000);
+}
+
+static void test_comparison_sampling_boundaries(void)
+{
+    ArgMonitor *monitor = arg_monitor_create();
+    assert(monitor);
+    ArgScope entries[] = {fixture_scope(1, ARG_GROUP_AGENT, "/agent.scope"),
+                          fixture_scope(2, ARG_GROUP_APP, "/app.scope")};
+    ArgScopeSnapshot snapshot = {entries, 2};
+    ArgWeights balanced = {100, 100}, to_app = {100, 400};
+    arg_monitor_observe_weights(monitor, &balanced);
+    /* Nine 1.2s intervals cover 10.8s. An interval count alone is insufficient. */
+    write_stat("/app.scope", "/cpu.stat", "usage_usec 200\n");
+    for (unsigned i = 0; i <= 9; ++i) {
+        char counter[48];
+        snprintf(counter, sizeof counter, "usage_usec %u\n", 50 + i);
+        write_stat("/agent.scope", "/cpu.stat", counter);
+        sample(monitor, snapshot, i * UINT64_C(1200000));
+    }
+    arg_monitor_observe_weights(monitor, &to_app);
+    ArgWeightComparison result = arg_monitor_comparison(monitor);
+    assert(result.state == ARG_COMPARE_COLLECTING && result.before.seconds == 10.8);
+    assert(result.before.agent_share == 100);
+    for (unsigned i = 10; i <= 19; ++i)
+        sample(monitor, snapshot, i * UINT64_C(1200000));
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_IDLE);
+    for (unsigned t = 24; t <= 34; ++t)
+        compare_sample(monitor, snapshot, t, 100 + t, 200 + t);
+    arg_monitor_observe_weights(monitor, NULL);
+    for (unsigned t = 35; t <= 38; ++t)
+        compare_sample(monitor, snapshot, t, 100 + t, 200 + t);
+    arg_monitor_observe_weights(monitor, &balanced);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_SHORT_BEFORE);
+    for (unsigned t = 39; t <= 49; ++t)
+        compare_sample(monitor, snapshot, t, 100 + t, 200 + t);
+    assert(arg_monitor_comparison(monitor).baseline_ready);
+    arg_monitor_observe_weights(monitor, &to_app);
+    compare_sample(monitor, snapshot, 50, 5, 250); /* Counter reset at the boundary. */
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_DATA_GAP);
+    arg_monitor_destroy(monitor);
+}
+
+static void test_weight_comparison(void)
+{
+    ArgMonitor *monitor = arg_monitor_create();
+    assert(monitor);
+    ArgScope entries[] = {fixture_scope(1, ARG_GROUP_AGENT, "/agent.scope"),
+                          fixture_scope(2, ARG_GROUP_APP, "/app.scope")};
+    ArgScopeSnapshot snapshot = {entries, 2};
+    ArgWeights balanced = {100, 100}, to_app = {100, 400};
+    arg_monitor_observe_weights(monitor, &balanced);
+    /* A single busy second and nine idle seconds. The window uses total
+     * CPU time, including the zero deltas, not an average of percentages. */
+    compare_sample(monitor, snapshot, 0, 0, 0);
+    for (unsigned t = 1; t <= 10; ++t)
+        compare_sample(monitor, snapshot, t, 300, 100);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_BASELINE_READY);
+    arg_monitor_observe_weights(monitor, &balanced);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_BASELINE_READY);
+    arg_monitor_observe_weights(monitor, NULL);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_POLICY_UNKNOWN);
+    /* Neither the pending sample nor the interval containing confirmation
+     * belongs to the before or after measurement. */
+    compare_sample(monitor, snapshot, 11, 1500, 1100);
+    arg_monitor_observe_weights(monitor, &to_app);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_COLLECTING);
+    for (unsigned t = 12; t <= 21; ++t) {
+        compare_sample(monitor, snapshot, t, 1500 + t, 1100 + 3 * t);
+        assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_COLLECTING);
+    }
+    compare_sample(monitor, snapshot, 22, 1522, 1166);
+    ArgWeightComparison result = arg_monitor_comparison(monitor);
+    assert(result.state == ARG_COMPARE_READY && result.before.seconds == 10 && result.after.seconds == 10);
+    assert(result.before.agent_share == 75 && result.after.agent_share == 25);
+    assert(result.previous.app == 100 && result.current.app == 400);
+
+    arg_monitor_observe_weights(monitor, &balanced);
+    compare_sample(monitor, snapshot, 23, 1522, 1166);
+    arg_monitor_observe_weights(monitor, &to_app);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_SHORT_BEFORE);
+    for (unsigned t = 24; t <= 34; ++t)
+        compare_sample(monitor, snapshot, t, 1522, 1166);
+    arg_monitor_observe_weights(monitor, &balanced);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_IDLE);
+    for (unsigned t = 35; t <= 45; ++t)
+        compare_sample(monitor, snapshot, t, 1522 + t, 1166 + t);
+    arg_monitor_observe_weights(monitor, &to_app);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_COLLECTING);
+    ++entries[0].scope_generation;
+    compare_sample(monitor, snapshot, 46, 1570, 1215);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_TARGET_CHANGED);
+    remove_stat("/app.scope", "/cpu.stat");
+    sample(monitor, snapshot, 47000000);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_DATA_GAP);
+    compare_sample(monitor, (ArgScopeSnapshot){entries, 1}, 48, 1600, 1230);
+    assert(arg_monitor_comparison(monitor).state == ARG_COMPARE_NEED_GROUPS);
+    arg_monitor_destroy(monitor);
+}
+
 int main(void)
 {
     assert(mkdtemp(root));
@@ -371,6 +479,8 @@ int main(void)
     test_cross_group_conflict("/agent.scope/child");
     test_cadence_and_partial_metrics();
     test_failed_managed_scope();
+    test_weight_comparison();
+    test_comparison_sampling_boundaries();
 
     remove_scope("/agent.scope/child");
     remove_scope("/agent.scope");
