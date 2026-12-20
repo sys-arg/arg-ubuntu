@@ -1,10 +1,30 @@
 # ARG · Agent Resource Governor
 
-경북대학교 ELEC462 시스템 프로그래밍 15팀 프로젝트입니다. ARG는 C11로 작성한 Ubuntu 터미널 프로그램입니다. AI 코딩 에이전트와 데스크톱 앱을 함께 실행할 때 두 그룹의 CPU 우선순위를 조절합니다. 예를 들어 Codex가 컴파일을 수행하는 동안 Chrome의 응답을 우선하고, 두 그룹의 사용량을 한 화면에서 확인할 수 있습니다.
+**Ubuntu에서 AI 코딩 에이전트와 데스크톱 앱의 CPU 우선순위를 조절하는 터미널 프로그램**
+
+경북대학교 ELEC462 시스템 프로그래밍 · 15팀 · C11 · 제품 C 코드 11,681줄 · [제출 버전 v1.0.0](https://github.com/sys-arg/arg-ubuntu/releases/tag/v1.0.0)
+
+Codex가 컴파일을 수행하는 동안 Chrome에도 CPU 시간이 필요합니다. ARG에서 **Weight to App**을 선택하면 두 프로그램이 CPU를 놓고 경쟁할 때 Chrome 쪽에 더 큰 가중치를 줄 수 있습니다. **Monitor**에서 두 그룹의 CPU 사용률과 메모리 사용량을 확인하세요.
+
+[핵심 기능](#핵심-기능) · [빌드 및 실행](#빌드-및-실행) · [시연 순서](#사용-방법) · [프로젝트 구조](#프로젝트-구조) · [시스템 프로그래밍 구현](#코드-규모와-시스템-프로그래밍-구현) · [성능 평가](#성능-평가) · [팀원](#팀원)
+
+## 실행 화면 미리보기
+
+UTM의 Ubuntu 데스크톱에서 Codex와 Chrome을 하나씩 실행하고 **Weight → Weight to App**을 선택했을 때의 화면 일부입니다.
+
+```text
+Weight to App (Applied) | Active Programs: 2
+Agent 20% / App 80%
+Weight request: Succeeded
+Agent applied: 100
+App applied: 400
+```
+
+위의 20%와 80%는 커널에 적용된 가중치 100 대 400을 비율로 표시한 값입니다. 같은 조건에서 실제로 어느 그룹이 CPU를 얼마나 썼는지는 **Monitor → All Groups**의 **Observed CPU Share**에서 확인합니다.
 
 ## 핵심 기능
 
-사용자가 수행할 일과 확인할 결과를 기준으로 **핵심 기능 6개**를 구분했습니다. Codex와 Chrome은 같은 실행 기능에, 프리셋과 Custom은 같은 가중치 설정 기능에 포함했습니다.
+**6개 기능**을 시연할 수 있습니다. 프로그램을 설치하기 전에도 첫 번째 기능인 환경 진단을 확인할 수 있습니다.
 
 | 기능 | 어디에서 | 확인할 수 있는 결과 |
 | --- | --- | --- |
@@ -15,9 +35,49 @@
 | 5. 인스턴스 선택 종료 | Stop → 대상 선택 → Stop Instance | 선택한 실행 인스턴스만 종료합니다. Chrome을 선택하면 Chrome 창은 닫히고 Codex와 ARG는 계속 사용할 수 있습니다. |
 | 6. 세션 전체 정리 및 종료 | Exit → Stop All and Exit | 관리 중인 프로그램 전체의 종료와 정리를 확인한 뒤 ARG가 터미널을 복원하고 셸로 돌아갑니다. 정리가 일부만 끝나면 화면에 남은 상태를 표시해 재시도할 수 있습니다. [생명주기와 종료](docs/lifecycle-management.md) |
 
-## 지원 환경
+## 빌드 및 실행
 
-Ubuntu 24.04 LTS 일반 사용자 세션과 systemd User Manager, 사용자 D-Bus, CPU controller가 활성화된 cgroup v2가 필요합니다. 개발·빌드·C 및 PTY 테스트는 GUI 없이 실행할 수 있습니다. ARG에서 두 프로그램을 시연하려면 활성 Ubuntu GUI 세션의 터미널에서 실행하세요. 통합 검수는 UTM Ubuntu ARM64의 X11 세션에서 수행했습니다.
+### 1. Ubuntu 환경 준비
+
+Ubuntu 24.04 LTS에서 GCC, GNU Make와 개발 라이브러리를 설치합니다. 빌드와 Help 확인은 GUI 없이도 가능합니다.
+
+```bash
+sudo apt update
+sudo apt install build-essential git pkg-config libsystemd-dev libncurses-dev \
+  libarchive-dev libcurl4-openssl-dev libssl-dev libjson-c-dev
+```
+
+### 2. 저장소 복제 및 빌드
+
+```bash
+git clone https://github.com/sys-arg/arg-ubuntu.git
+cd arg-ubuntu
+pkg-config --exists libsystemd ncursesw libarchive libcurl openssl json-c
+make
+./arg --help
+```
+
+`make`가 저장소 루트에 `arg` 실행 파일을 만듭니다. Help의 예상 출력은 `Usage: arg [--help]`입니다. Release 소스를 받은 경우 `Makefile`이 있는 디렉터리에서 `pkg-config` 확인부터 시작하세요. 클린 빌드 명령은 `make clean && make`입니다.
+
+### 3. Codex와 Chrome 준비
+
+두 창을 함께 시연하려면 Ubuntu 게스트 안에 **Codex CLI**와 아키텍처에 맞는 **Google Chrome**을 설치하세요. Codex 공식 설치기에는 `curl`, Codex 창을 여는 데는 `xterm`, X11 연결 확인에는 `xdpyinfo`가 필요합니다. Wayland 진단용 `wayland-info`는 `wayland-utils` 패키지가 제공합니다. [Codex CLI 설치 안내](https://learn.chatgpt.com/docs/codex/cli) · [Chrome 공식 배포 페이지](https://www.google.com/chrome/)
+
+```bash
+sudo apt install curl xterm x11-utils
+```
+
+### 4. 일반 사용자로 실행
+
+Ubuntu 데스크톱에 로그인한 뒤 **그 데스크톱의 터미널**에서 실행하세요. ARG는 사용자 세션의 systemd User Manager, 사용자 D-Bus, CPU controller가 활성화된 cgroup v2를 사용합니다.
+
+```bash
+./arg
+```
+
+첫 화면에서 **Run**을 열어 설치 상태를 확인합니다. 미설치 프로그램을 선택하면 공식 설치 안내가 표시됩니다. Codex로 실제 작업을 하려면 열린 Codex 창에서 인증을 마치세요.
+
+### 지원 환경
 
 | 프로그램 | 설치 탐색 예 | ARG 실행 조건 |
 | --- | --- | --- |
@@ -27,41 +87,9 @@ Ubuntu 24.04 LTS 일반 사용자 세션과 systemd User Manager, 사용자 D-Bu
 
 Codex CLI 자체는 일반 터미널에서도 사용할 수 있습니다. ARG에서 Codex를 실행할 때는 독립 xterm을 열기 때문에 X11 연결이 필요합니다. [Run 안내 변경 기록](docs/PR65.md)
 
-## 빌드 및 실행
+## 사용 방법
 
-Ubuntu 터미널에서 빌드 의존성을 설치합니다. `sudo`는 시스템 패키지 설치에만 사용하고 ARG는 일반 사용자로 실행하세요.
-
-```bash
-sudo apt update
-sudo apt install build-essential git pkg-config libsystemd-dev libncurses-dev \
-  libarchive-dev libcurl4-openssl-dev libssl-dev libjson-c-dev
-```
-
-Codex의 공식 standalone 설치기는 `curl` 명령을 사용합니다. X11 시연에는 xterm과 `xdpyinfo`가 필요합니다. Wayland 연결 확인에 `wayland-info`가 필요한 경우 Ubuntu의 `wayland-utils` 패키지를 사용합니다.
-
-```bash
-sudo apt install curl xterm x11-utils
-```
-
-- Ubuntu 게스트 안에 Codex CLI를 설치합니다. 새 프로젝트 작업에 Codex를 사용하려면 Codex 창에서 인증을 마칩니다. [Codex CLI 공식 설치 안내](https://learn.chatgpt.com/docs/codex/cli)
-- 평가 환경의 CPU 아키텍처에 맞는 Google Chrome Linux 설치본을 준비합니다. [Google Chrome 공식 배포 페이지](https://www.google.com/chrome/)
-
-제출용 `main`을 복제하거나 Release 소스를 푼 뒤, `Makefile`이 있는 디렉터리에서 실행합니다.
-
-```bash
-git clone https://github.com/sys-arg/arg-ubuntu.git
-cd arg-ubuntu
-pkg-config --exists libsystemd ncursesw libarchive libcurl openssl json-c
-make
-./arg --help
-./arg
-```
-
-새로 빌드하려면 `make clean && make`를 실행합니다. 이미 소스를 받아 둔 경우 저장소 루트에서 `pkg-config` 확인부터 시작하면 됩니다. `./arg --help`의 예상 출력은 `Usage: arg [--help]`입니다.
-
-## 데모 · UTM에서 확인한 실행 흐름
-
-위·아래 방향키로 선택하고 Enter로 실행합니다. Esc 또는 화면의 **Back**으로 돌아갑니다.
+위·아래 방향키로 메뉴를 고르고 **Enter**로 실행합니다. **Esc** 또는 **Back**으로 이전 화면에 돌아갑니다. 아래 순서는 UTM Ubuntu ARM64의 X11 세션에서 확인했습니다.
 
 1. **Run → Agent → Codex CLI**를 선택합니다. 별도 `ARG Codex` 창이 열리고 방향키 입력이 해당 창에서 동작합니다.
 2. **Run → App → Google Chrome**을 선택합니다. Chrome 창이 열리면 ARG의 `Active Programs`가 2가 됩니다.
@@ -70,17 +98,7 @@ make
 5. **Stop**에서 Chrome 인스턴스를 선택하고 **Stop Instance**를 확정합니다. Chrome이 종료되고 Codex는 계속 실행됩니다. Chrome을 다시 실행한 뒤 브라우저 창을 닫아도 ARG가 종료를 감지합니다.
 6. Chrome을 한 번 더 실행한 뒤 **Exit → Stop All and Exit**를 선택합니다. 관리 프로그램이 있으면 **Cancel**이 먼저 선택됩니다. 모두 종료하려면 **Stop All and Exit**를 직접 선택하세요. 관리 프로그램이 0개일 때는 Enter로 바로 종료할 수 있습니다.
 
-실제 화면에서 옮긴 일부 출력입니다.
-
-```text
-Weight to App (Applied) | Active Programs: 2
-Agent 20% / App 80%
-Weight request: Succeeded
-Agent applied: 100
-App applied: 400
-```
-
-실제 UTM 시연에서는 위 순서로 두 창의 동시 실행, 커널 가중치 변경, 선택 종료, 재실행·자연 종료, 전체 종료를 확인했습니다. 전체 종료 코드는 0이었고 기존 외부 시험 프로세스와 파일은 유지됐습니다. [UTM 관측 기록과 검증 범위](https://github.com/sys-arg/arg-ubuntu/blob/0fb2e6309560d6a62d232ee423c8a78b8ff2ee23/docs/acceptance-tests.md#2026-12-19-utm-제출-후보-실제-인수)
+전체 종료 뒤 셸의 종료 코드는 0이었고 외부 시험 프로세스와 파일은 유지됐습니다. [UTM 관측 기록과 검증 범위](https://github.com/sys-arg/arg-ubuntu/blob/0fb2e6309560d6a62d232ee423c8a78b8ff2ee23/docs/acceptance-tests.md#2026-12-19-utm-제출-후보-실제-인수)
 
 ## 실행이 막힐 때
 
@@ -92,6 +110,36 @@ App applied: 400
 | User Manager·D-Bus 초기화 실패 | 일반 사용자 로그인 세션에서 `systemctl --user show -p Version`으로 연결을 확인합니다. `stat -fc %T /sys/fs/cgroup`의 cgroup v2 출력은 `cgroup2fs`입니다. |
 | Controller lock 보유 메시지 | 같은 사용자 계정에서 먼저 실행한 ARG를 사용하거나 그 창에서 정상 종료한 뒤 다시 실행합니다. |
 | `Request: Busy` | 이번 입력은 접수되지 않았습니다. `Last accepted`는 이전에 접수된 작업의 상태입니다. 잠시 기다린 뒤 원하는 동작을 다시 선택하세요. |
+
+## 프로젝트 구조
+
+**Weight**에서 정책을 고르면 Controller가 사용자 systemd를 통해 Agent와 App 그룹의 가중치를 적용합니다. **Monitor**는 각 관리 scope의 커널 통계를 읽습니다. 아래 그림의 화살표는 요청과 측정값이 이동하는 방향입니다.
+
+```mermaid
+flowchart LR
+    UI["터미널 화면 · ncursesw"] -->|사용자 요청| C["Controller"]
+    C -->|실행 및 가중치 설정| S["systemd User Manager"]
+    S -->|그룹과 실행 단위 관리| G["cgroup v2 · slice와 scope"]
+    G -->|CPU 시간 및 메모리| M["Monitor"]
+    M -->|그룹별 집계| C
+    C -->|상태 갱신| UI
+```
+
+| 경로 | 역할 |
+| --- | --- |
+| [Makefile](Makefile) | `src/*.c`를 컴파일하고 루트에 `arg`를 생성합니다. |
+| [src/](src/) | 프로그램 진입점, TUI, Controller, 실행·종료·자원 관리 구현입니다. |
+| [include/](include/) | 모듈이 공유하는 타입과 공개 인터페이스입니다. |
+| [docs/](docs/) | CPU 정책과 프로세스 생명주기 설계, UTM 인수 및 성능 검증 기록입니다. |
+
+### 기술 스택
+
+| 영역 | 기술 | ARG에서의 역할 |
+| --- | --- | --- |
+| 언어와 빌드 | C11, GCC, GNU Make, pkg-config | Ubuntu용 실행 파일을 빌드합니다. |
+| 화면과 동시 처리 | ncursesw, POSIX threads | 메인 스레드는 키 입력과 화면 갱신을 맡고 작업 스레드는 백엔드 요청을 처리합니다. |
+| 프로세스 관리 | POSIX/Linux API, Unix 도메인 소켓, pidfd | 자식 실행을 승인하고 관리 대상의 종료를 추적합니다. |
+| 자원 제어와 측정 | libsystemd의 sd-bus, systemd-run, cgroup v2 | 실행별 scope를 만들고 그룹의 CPU 가중치를 적용하며 CPU·메모리 통계를 읽습니다. |
 
 ## 코드 규모와 시스템 프로그래밍 구현
 
@@ -114,22 +162,6 @@ App applied: 400
 - **Unix 도메인 소켓 IPC와 프로세스 식별** — 부모는 자식의 UID와 시작 시각을 확인하고 pidfd를 확보한 뒤 소켓으로 실행 허가를 보냅니다. 자식은 허가를 받은 뒤 `execve`를 호출합니다. [프로세스 실행](src/process_manager.c)
 - **systemd 사용자 D-Bus와 cgroup v2** — systemd 사용자 D-Bus로 두 그룹의 slice에 CPUWeight를 설정합니다. 각 프로그램은 해당 그룹 아래의 scope에서 실행되며, ARG는 커널의 `cpu.weight`를 다시 읽어 실제 적용값을 확인합니다. Monitor는 scope의 `cpu.stat`과 `memory.current`를 읽습니다. CPU Usage 100%는 논리 CPU 하나에 해당하며, Observed CPU Share는 관측 구간에 두 그룹이 실제 사용한 CPU 시간의 비율입니다. [cgroup 관리](src/cgroup_manager.c) · [측정값 수집](src/metrics.c) · [CPUWeight 정책](docs/cpu-policy.md)
 
-## 빌드·실행 검증
-
-Ubuntu 24.04 ARM64의 새 환경에서 빌드 의존성을 설치하고 Codex CLI 0.179.0과 Google Chrome 159.0.8154.112의 설치 및 버전 출력을 확인했습니다. UTM X11에서는 기존 설치본으로 Codex 로그인 화면과 Chrome 창을 열고, 네 가지 CPU 정책, 두 그룹의 Monitor 집계, Chrome 선택 종료·재실행·자연 종료를 확인했습니다. 두 창이 열린 상태에서 전체 종료 후 셸의 종료 코드는 0이었고 터미널 속성과 Controller 잠금이 복구됐습니다. GUI 환경 변수를 제거한 실행에서는 두 프로그램의 설치 경로와 데스크톱 터미널 안내가 표시됐습니다. Codex 계정 인증과 온라인 응답은 검수 범위 밖입니다.
-
-아래 개발 커밋에서 클린 빌드, Help, C 테스트 실행 파일 17종과 PTY 30건을 확인할 수 있습니다. 제출용 소스의 빌드와 실행에는 Python이 필요하지 않습니다. [개발 테스트](https://github.com/sys-arg/arg-ubuntu/tree/7474f04a127a753d5dbd73be42fbc7b93929f143/tests)
-
-```bash
-git clone -b dev https://github.com/sys-arg/arg-ubuntu.git arg-ubuntu-dev
-cd arg-ubuntu-dev
-git switch --detach 7474f04a127a753d5dbd73be42fbc7b93929f143
-sudo apt install python3
-make clean && make
-./arg --help
-make -f tests/Makefile test
-```
-
 ## 성능 평가
 
 UTM Ubuntu ARM64에서 제품 커밋 `e70dde4`로 측정했습니다. 논리 CPU 두 개에서 Codex의 로컬 GCC 작업과 Chrome의 Web Worker에 부하를 주고, 5초 예열 후 시행당 30초 동안 클릭 37건을 수집했습니다. Chrome 지연은 클릭 핸들러 진입부터 다음 프레임 콜백까지입니다. 표는 유효 시행의 평균이며 P95 열은 시행별 P95의 평균입니다. [측정 절차 및 지표](https://github.com/sys-arg/arg-ubuntu/blob/fe18f26106d1f67d64845056b161c7da7a4db68b/docs/benchmark.md#phase-b-실제-제품-수집기)
@@ -141,6 +173,31 @@ UTM Ubuntu ARM64에서 제품 커밋 `e70dde4`로 측정했습니다. 논리 CPU
 | Agent 우선 (400/100) | 2 | 23.93% | 8.37 / 19.85 ms | 141.50 |
 
 App 우선에서는 Balanced보다 App CPU 비중이 28.98%p 높았고 GCC 완료 수는 줄었습니다. Chrome 평균 지연은 0.45 ms 낮았지만 P95는 2.57 ms 높았습니다. 150 ms 지연 주입 대조는 재시행에서 클릭 37/37건, 평균 155.09 ms, P95 159.70 ms였습니다. ARG 미적용 기준선은 자동 정리 검증에 실패해 정책 비교에서 제외했습니다. Agent 우선 추가 시행, 제품 유휴 측정과 독립 검토는 남아 있습니다. [성능 평가 이슈](https://github.com/sys-arg/arg-ubuntu/issues/24)
+
+커널의 CPUWeight 동작을 먼저 확인한 Phase A의 그래프 8종도 볼 수 있습니다. 위 표는 실제 ARG에서 Codex와 Chrome을 실행한 Phase B 결과입니다. [Phase A 그래프 모음](https://github.com/sys-arg/arg-ubuntu/issues/24#issuecomment-7438422085)
+
+## 빌드·실행 검증
+
+Ubuntu 24.04 ARM64의 새 환경에서 빌드 의존성을 설치하고 Codex CLI 0.179.0과 Google Chrome 159.0.8154.112의 설치 및 버전 출력을 확인했습니다. UTM X11에서는 기존 설치본으로 Codex 로그인 화면과 Chrome 창을 열고, 네 가지 CPU 정책, 두 그룹의 Monitor 집계, Chrome 선택 종료·재실행·자연 종료를 확인했습니다. 두 창이 열린 상태에서 전체 종료 후 셸의 종료 코드는 0이었고 터미널 속성과 Controller 잠금이 복구됐습니다. GUI 환경 변수를 제거한 실행에서는 두 프로그램의 설치 경로와 데스크톱 터미널 안내가 표시됐습니다. Codex 계정 인증과 온라인 응답은 검수 범위 밖입니다.
+
+개발 커밋에서 클린 빌드, Help, C 테스트 실행 파일 17종과 PTY 테스트 30건이 통과했습니다. [개발 테스트](https://github.com/sys-arg/arg-ubuntu/tree/7474f04a127a753d5dbd73be42fbc7b93929f143/tests)
+
+<details>
+<summary>개발 테스트 재현 명령</summary>
+
+Python 3는 개발용 PTY 테스트에서 사용합니다.
+
+```bash
+git clone -b dev https://github.com/sys-arg/arg-ubuntu.git arg-ubuntu-dev
+cd arg-ubuntu-dev
+git switch --detach 7474f04a127a753d5dbd73be42fbc7b93929f143
+sudo apt install python3
+make clean && make
+./arg --help
+make -f tests/Makefile test
+```
+
+</details>
 
 ## 알려진 한계
 
