@@ -28,6 +28,18 @@ static bool run_supported(const ArgProgramView *program)
     return !strcmp(program->id, "codex") || !strcmp(program->id, "chrome");
 }
 
+static bool installable(const ArgSetupView *setup, ArgProgramId id)
+{
+    for (size_t i = 0; id && i < setup->target_count; ++i) {
+        const ArgSetupTargetView *target = &setup->targets[i];
+        if (target->target.kind == ARG_INSTALL_TARGET_PROGRAM && target->selectable &&
+            target->presence == ARG_PROGRAM_ABSENT && target->target.data.program &&
+            strcmp(target->target.data.program, id) == 0)
+            return true;
+    }
+    return false;
+}
+
 static const char *program_status(const ArgProgramView *program)
 {
     bool supported = run_supported(program);
@@ -69,6 +81,13 @@ bool screens_run_sync(Screens *ui, const ArgTuiSnapshot *snapshot)
         ui->nav[SCREEN_RUN].choice = 2;
         return true;
     }
+    if (ui->page == SCREEN_RUN_INSTALL &&
+        !installable(&snapshot->setup, ui->run_install)) {
+        ui->nav[SCREEN_RUN_MANUAL] = (ScreenNav){0};
+        screen_open(ui, SCREEN_RUN_MANUAL);
+        ui->discard_input = true;
+        return true;
+    }
     if (ui->page != SCREEN_AGENT && ui->page != SCREEN_APP)
         return false;
 
@@ -107,6 +126,32 @@ static ScreenPage install_back(const Screens *ui, const ArgTuiSnapshot *snapshot
     return program->group == ARG_GROUP_AGENT ? SCREEN_AGENT : SCREEN_APP;
 }
 
+static void manual_setup(const ArgProgramView *program, ScreenView *view)
+{
+    if (!program || program->presence != ARG_PROGRAM_ABSENT) {
+        screen_text(view, "Program status changed. Return to the program list to check it.");
+        screen_back(view, "Return to program selection");
+        return;
+    }
+
+    screen_line(view, "%s is not installed.", program->label ? program->label : program->id);
+    if (run_supported(program)) {
+        screen_text(view, "Install it in Ubuntu using the official instructions.");
+        if (strcmp(program->id, "codex") == 0) {
+            screen_text(view, "https://learn.chatgpt.com/docs/codex/cli");
+            screen_text(view, "ARG also needs xterm and an active X11 session for Codex.");
+        } else {
+            screen_text(view, "https://www.google.com/chrome/");
+        }
+        screen_text(view, "Reopen ARG from the desktop terminal after installation.");
+    } else {
+        screen_text(view, "Run is unsupported. ARG only detects this program.");
+    }
+    screen_text(view, "See README.md for Ubuntu setup steps and supported programs.");
+    screen_text(view, "https://github.com/sys-arg/arg-ubuntu#readme");
+    screen_back(view, "Return to program selection");
+}
+
 void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenView *view)
 {
     screen_request(view, "Run request", &snapshot->run_request, ui->run_id);
@@ -116,6 +161,8 @@ void screens_run_view(const Screens *ui, const ArgTuiSnapshot *snapshot, ScreenV
         screen_back(view, "Return to main menu");
         if (screens_setup_visible(&snapshot->setup))
             screen_choice(view, "Installation Status", "Review installation progress");
+    } else if (ui->page == SCREEN_RUN_MANUAL) {
+        manual_setup(screen_program(snapshot, ui->run_install), view);
     } else if (ui->page == SCREEN_RUN_INSTALL) {
         screen_choice(view, "Cancel", "Return to program selection");
         screen_choice(view, "Install and Run", "Requires automatic installation support");
@@ -160,6 +207,10 @@ void screens_run_action(Screens *ui, const ArgTuiSnapshot *snapshot,
             screen_open(ui, choice == 0 ? SCREEN_AGENT : SCREEN_APP);
         return;
     }
+    if (ui->page == SCREEN_RUN_MANUAL) {
+        screen_open(ui, install_back(ui, snapshot));
+        return;
+    }
     if (ui->page == SCREEN_RUN_INSTALL) {
         ScreenPage previous = install_back(ui, snapshot);
         if (back || choice == 0) {
@@ -167,7 +218,8 @@ void screens_run_action(Screens *ui, const ArgTuiSnapshot *snapshot,
             return;
         }
         const ArgProgramView *program = screen_program(snapshot, ui->run_install);
-        if (!program || program->presence != ARG_PROGRAM_ABSENT) {
+        if (!program || program->presence != ARG_PROGRAM_ABSENT ||
+            !installable(&snapshot->setup, program->id)) {
             ui->input_result = ARG_UNAVAILABLE;
             return;
         }
@@ -200,8 +252,10 @@ void screens_run_action(Screens *ui, const ArgTuiSnapshot *snapshot,
         screen_open(ui, SCREEN_RUN);
     } else if (program->presence == ARG_PROGRAM_ABSENT) {
         ui->run_install = program->id;
-        ui->nav[SCREEN_RUN_INSTALL] = (ScreenNav){0};
-        screen_open(ui, SCREEN_RUN_INSTALL);
+        ScreenPage page = installable(&snapshot->setup, program->id) ?
+                          SCREEN_RUN_INSTALL : SCREEN_RUN_MANUAL;
+        ui->nav[page] = (ScreenNav){0};
+        screen_open(ui, page);
     } else if (!ready(program)) {
         ui->input_result = ARG_UNAVAILABLE;
     } else if (screen_pending(&snapshot->run_request, ui->run_id)) {

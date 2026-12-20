@@ -205,7 +205,7 @@ PR #49 리뷰 대응에서 최신 `dev`(`3340716fe1082f698357d6051c6af4fadcfc51a
 | Chrome 시작 페이지와 Custom 개선 | `7a48daf4a13faddaf0768221a540aa69ce7c64a6` | 2026-12-07 02:09:54 KST 종료 후 실측 수집. 작성자 전체 재실행 C 17/17, Python PTY 28/28. |
 | `dev` 병합 | `1667fcc060f4b2cc597f73b61de9fe5fa3bce910` | PR #54가 2026-12-07 05:15:37 KST에 병합됐다. 최종 후보와의 Git diff가 비어 있고 트리 SHA가 일치한다. 검증 실행 시점의 SHA는 위 후보별 기록을 따른다. |
 
-실제 제품 증거는 사용자 제공 터미널 출력·관측 기록과 PR #54의 단계별 실측 요약을 사용했다. Codex 작성자 자동 검증의 명령과 결과는 #22 변경 기록에 있다. 해당 기록의 `남은 실제 인수` 절은 자동 검증 단계의 기록이다. BUILD의 자동 검증에는 의존성 점검, 기본 클린 빌드, C11 `-Wall -Wextra -Werror` 빌드와 `./arg --help`가 포함된다. C 숫자는 테스트 실행 파일 수다. Controller–ncurses PTY와 Process/Lifecycle 결합 회귀는 대체 백엔드를 사용한다. [PR #54](https://github.com/sys-arg/arg-ubuntu/pull/54) · [#22 통합 변경 기록](PR-pending-22.md)
+실제 제품 증거는 사용자 제공 터미널 출력·관측 기록과 PR #54의 단계별 실측 요약을 사용했다. Codex 작성자 자동 검증의 명령과 결과는 #22 변경 기록에 있다. 해당 기록의 `남은 실제 인수` 절은 자동 검증 단계의 기록이다. BUILD의 자동 검증에는 의존성 점검, 기본 클린 빌드, C11 `-Wall -Wextra -Werror` 빌드와 `./arg --help`가 포함된다. C 숫자는 테스트 실행 파일 수다. Controller–ncurses PTY와 Process/Lifecycle 결합 회귀는 대체 백엔드를 사용한다. [PR #54](https://github.com/sys-arg/arg-ubuntu/pull/54) · [#22 통합 변경 기록](PR54.md)
 
 사전 준비 도구 결과와 모듈별 검증의 적용 범위는 각 변경 기록에 따른다. 특히 #20 검증 도구와 #21 독립 리뷰에서 관측한 Chrome 이탈·재편입은 해당 버전의 모듈 검증 증거다. 최종 통합 제품에서 이탈 후 재편입한 사례는 아래 CGROUP 행에 기록한 증거 범위를 따른다. [PR #49 준비](PR49.md) · [PR #50 실행](PR50.md) · [PR #52 scope 재편입](PR52.md) · [PR #53 생명주기](PR53.md)
 
@@ -286,7 +286,7 @@ Custom 65:35의 325/175는 최종 후보 종료 후 수집에서도 확인했다
 
 ## 리뷰와 알려진 결함
 
-초기 후보 `aab460e` 대상 독립 리뷰는 Request Changes(P1 0건, P2 3건, P3 1건)였다. `3977d22`에서 아래 네 건을 수정했다. 작성자 보고에서 각 재현 테스트는 수정 전에 실패했고 수정 후 통과했다. PR #54의 GitHub 승인에는 재실행 결과가 첨부되지 않았고 최종 수정 SHA 대상 별도 독립 재리뷰는 미수행이다. [통합 변경 기록](PR-pending-22.md#최종-독립-리뷰-대응) · [PR #54 본문](https://github.com/sys-arg/arg-ubuntu/pull/54) · [PR #54 승인](https://github.com/sys-arg/arg-ubuntu/pull/54#pullrequestreview-6212935116)
+초기 후보 `aab460e` 대상 독립 리뷰는 Request Changes(P1 0건, P2 3건, P3 1건)였다. `3977d22`에서 아래 네 건을 수정했다. 작성자 보고에서 각 재현 테스트는 수정 전에 실패했고 수정 후 통과했다. PR #54의 GitHub 승인에는 재실행 결과가 첨부되지 않았고 최종 수정 SHA 대상 별도 독립 재리뷰는 미수행이다. [통합 변경 기록](PR54.md#최종-독립-리뷰-대응) · [PR #54 본문](https://github.com/sys-arg/arg-ubuntu/pull/54) · [PR #54 승인](https://github.com/sys-arg/arg-ubuntu/pull/54#pullrequestreview-6212935116)
 
 | 리뷰에서 재현된 문제 | 수정 후 작성자 회귀 |
 | --- | --- |
